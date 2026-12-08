@@ -154,3 +154,7 @@ sdkconfig.*
 /dependencies.lock
 
 api-docs/
+
+# Device secrets (see secrets.yaml.example)
+secrets.yaml
+secrets.yml

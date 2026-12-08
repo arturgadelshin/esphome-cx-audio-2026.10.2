@@ -54,6 +54,7 @@ class MicroWakeWord final : public Component
 
   void set_features_step_size(uint8_t step_size) { this->features_step_size_ = step_size; }
 
+  microphone::MicrophoneSource *get_microphone_source() const { return this->microphone_source_; }
   void set_microphone_source(microphone::MicrophoneSource *microphone_source) {
     this->microphone_source_ = microphone_source;
   }
