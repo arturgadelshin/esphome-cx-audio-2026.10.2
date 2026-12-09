@@ -3,3 +3,9 @@
 *.png binary
 *.gif binary
 *.apng binary
+
+# Synaptics CX20921 SDK objects of the cx_audio component: precompiled ELF
+# objects linked into the cx_audio_sdk IDF component. Must stay byte-exact,
+# so keep them out of the "* text eol=lf" normalization above.
+esphome/components/cx_audio/lib/sdk_objs/*.o binary
+esphome/components/cx_audio/lib/*.a binary

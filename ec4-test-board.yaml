@@ -38,21 +38,22 @@ substitutions:
   ann_db_min: "-32"
   ann_db_max: "-14"
 
-# Все компоненты — из ЭТОГО репозитория (полное дерево esphome 2026.10.2):
-# cx_audio/cx_i2s (Synaptics CX20921 + порт пре-ролла), micro_wake_word
-# (геттер get_microphone_source() — управление gain источника из lambda)
-# и speaker_tap (отвод PCM для эффекта «Announce»; перенесён из
-# ES7210-TDM, где он есть только на master). external_components штатно
-# перекрывают встроенные компоненты ESPHome: патчи применяются и к
-# стоковой установке ESPHome, не только к этому форку. Тег =
-# зафиксированный код (новый ref = новый кэш, refresh не нужен);
-# следующий фикс = новый тег + смена этой строки.
+# Компоненты — из форка esphome 2026.10.2 (github.com/arturgadelshin/
+# esphome-cx-audio-2026.10.2), тег preroll-4: cx_audio/cx_i2s с патчем
+# пре-ролла, speaker_tap для «кольца», micro_wake_word с геттером
+# get_microphone_source() и yield'ом в цикле инференса (без него на
+# классическом ESP32 инференс душит idle-задачу — task watchdog, краши
+# ec4 08–09.12). Сборка не зависит от патча образа контейнера (тот живёт
+# в /esphome и стирается при обновлении образа). Тег = зафиксированный код
+# (новый ref = новый кэш); следующий фикс = новый тег в форке + смена этой
+# строки. Источник перекрывает и встроенные компоненты образа, и локальную
+# папку components/.
 external_components:
   - source:
       type: git
       url: https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2
-      ref: preroll-2
-    components: [cx_audio, cx_i2s, micro_wake_word, speaker_tap]
+      ref: preroll-4
+    components: [cx_audio, cx_i2s, speaker_tap, micro_wake_word]
 
 esphome:
   name: "ec4-test-board"
@@ -338,7 +339,7 @@ micro_wake_word:
     # CX-микрофона ec4 на ~20-30 dB громче ES7210 (Peak −25..−34 dB при
     # тишине), усиление x10 уведёт поток в клиппинг и сломает детект.
     gain_factor: 2
-
+  vad: 
   on_wake_word_detected:
     # Взводим пре-ролл ДО всего (до wake-звука): в реплей попадут секунды
     # ДО wake-слова, без эха собственного динамика. Публикация заморожена
@@ -381,6 +382,7 @@ micro_wake_word:
                 # mic-задачу НЕ трогаем: ref_count > 1 => только отписка.
                 - delay: 250ms
                 - micro_wake_word.stop
+
 
 # =============== VOICE ASSISTANT ===============
 voice_assistant:
@@ -473,7 +475,7 @@ script:
                   - light.turn_on:
                       id: led_ring
                       effect: "Idle"
-                      brightness: 80%
+                      brightness: 100%
 
   # Единая точка перезапуска mww после рана — покрывает любой финал:
   #  - «тихий ран» (HA не вернул ни ответа, ни ошибки): media on_idle не
@@ -546,7 +548,9 @@ switch:
 light:
   - platform: esp32_rmt_led_strip
     id: led_ring
-    name: "${friendly_name} Light"
+    # Имя без ${friendly_name}: HA сам добавляет префикс устройства,
+    # иначе получается «EC4 Test Board EC4 Test Board Light».
+    name: "Light"
     pin: GPIO27
     num_leds: 24
     channel_colors: GRB
@@ -597,18 +601,18 @@ light:
               g = 1.0f - t;
               b = 0.0f;
             }
-            const int tail = 10;          // длина хвоста (LED)
+            const int tail = 14;          // длина хвоста (LED) — было 10
             int h = (int) head;
             for (int i = 0; i < n; i++) {
               int d = h - i;
               if (d < 0) d += n;
               float f = 1.0f - (float) d / tail;
-              if (f <= 0.0f) {
-                it[i] = Color(0, 0, 0);
-              } else {
-                f = f * f;
-                it[i] = Color((int) (r * 255.0f * f), (int) (g * 255.0f * f), (int) (b * 255.0f * f));
-              }
+              // Было: f = f*f (квадратичный спад — хвост почти чёрный,
+              // кольцо выглядело тусклым). Теперь: линейный спад + слабая
+              // подложка 6% на всё кольцо, чтобы контур читался целиком.
+              const float base = 0.06f;
+              float k = (f > 0.0f ? f : 0.0f) * (1.0f - base) + base;
+              it[i] = Color((int) (r * 255.0f * k), (int) (g * 255.0f * k), (int) (b * 255.0f * k));
             }
       # === Ассистент отвечает: кольцо дышит в такт аудио (PCM-тап) ===
       #     Всё кольцо светится целиком, меняются яркость и оттенок.
@@ -715,27 +719,6 @@ sensor:
 button:
   - platform: restart
     name: "Restart module"
-
-  # Дамп последних ~8 с живого потока микрофона (WAV) на коллектор:
-  # послушать, что именно слышит wake-модель.
-  - platform: template
-    name: "Записать аудио"
-    entity_category: diagnostic
-    on_press:
-      - lambda: 'id(external_mic)->capture_trigger();'
-
-# =============== TEXT SENSOR ===============
-text_sensor:
-  - platform: template
-    name: "Микрофон прошивка"
-    entity_category: diagnostic
-    lambda: |-
-      char buf[112];
-      snprintf(buf, sizeof(buf),
-               "mic_gain=%d va_gain=%d mww_gain=%d cutoff->Sensitivity",
-               (int) id(g_mic_gain), (int) id(g_va_gain), (int) id(g_mww_gain));
-      return {buf};
-    update_interval: 10s
 
 # =============== SELECT ===============
 # Чувствительность wake-модели — как на gg-voice: выбранное значение
