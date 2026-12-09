@@ -38,28 +38,21 @@ substitutions:
   ann_db_min: "-32"
   ann_db_max: "-14"
 
-# Компоненты из ЭТОГО репозитория (полное дерево esphome 2026.10.2):
-# cx_audio/cx_i2s (Synaptics CX20921 + порт пре-ролла) и micro_wake_word
-# (геттер get_microphone_source() — управление gain источника из lambda).
-# external_components штатно перекрывают встроенные компоненты ESPHome:
-# патч mww применяется и к стоковой установке ESPHome, не только к этому
-# форку. Тег = зафиксированный код (новый ref = новый кэш, refresh не
-# нужен); следующий фикс = новый тег + смена этой строки.
+# Все компоненты — из ЭТОГО репозитория (полное дерево esphome 2026.10.2):
+# cx_audio/cx_i2s (Synaptics CX20921 + порт пре-ролла), micro_wake_word
+# (геттер get_microphone_source() — управление gain источника из lambda)
+# и speaker_tap (отвод PCM для эффекта «Announce»; перенесён из
+# ES7210-TDM, где он есть только на master). external_components штатно
+# перекрывают встроенные компоненты ESPHome: патчи применяются и к
+# стоковой установке ESPHome, не только к этому форку. Тег =
+# зафиксированный код (новый ref = новый кэш, refresh не нужен);
+# следующий фикс = новый тег + смена этой строки.
 external_components:
   - source:
       type: git
       url: https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2
-      ref: preroll-1
-    components: [cx_audio, cx_i2s, micro_wake_word]
-  # speaker_tap (эффект «Announce» на LED-кольце) — из репозитория gg-voice.
-  # В теге preroll-7 этого компонента ещё нет (появился на master ПОСЛЕ
-  # тега) — берём master, где он есть; по конвенции того репо после
-  # вливания в master ref = master. Кэш esphome обновляется раз в сутки.
-  - source:
-      type: git
-      url: https://github.com/arturgadelshin/ES7210-TDM
-      ref: master
-    components: [speaker_tap]
+      ref: preroll-2
+    components: [cx_audio, cx_i2s, micro_wake_word, speaker_tap]
 
 esphome:
   name: "ec4-test-board"
