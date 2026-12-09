@@ -216,6 +216,17 @@ void MicroWakeWord::inference_task(void *params) {
         // The frontend buffers samples internally and only emits a feature once it has a full window, so we can
         // hand it whatever the source exposes. The frontend consumes at least one sample per call, so available()
         // strictly decreases and this loop always terminates.
+        // Anti-starvation: when inference runs slower than the microphone fills
+        // the ring buffer (WiFi/PSRAM/flash cache contention on the classic
+        // ESP32), the producer keeps this loop non-empty forever, the task
+        // never blocks, the core's idle task starves and the task watchdog
+        // panics (ec4 crashes 08-09.12: esp_nn_conv_s8 / WindowProcessSamples /
+        // ConcatenationEval / MicroResourceVariables::Assign - all sampled
+        // inside this loop). Yield once per 250 ms of continuous processing so
+        // idle always runs, and surface pending commands promptly (a starved
+        // loop otherwise ignores micro_wake_word.stop for the whole backlog,
+        // which is exactly when the yaml's VA/announcement guards need it).
+        uint32_t last_yield_ms = millis();
         while (audio_source->available() >= sizeof(int16_t)) {
           const size_t samples_available = audio_source->available() / sizeof(int16_t);
           const int16_t *audio_data = reinterpret_cast<const int16_t *>(audio_source->data());
@@ -233,6 +244,16 @@ void MicroWakeWord::inference_task(void *params) {
 
             // Process each model's probabilities and possibly send a Detection Event to the queue
             this_mww->process_probabilities_();
+          }
+
+          if (millis() - last_yield_ms >= 250) {
+            vTaskDelay(1);  // blocks for >= 1 tick, so the idle task is guaranteed to run
+            last_yield_ms = millis();
+            if (xEventGroupGetBits(this_mww->event_group_) &
+                (EventGroupBits::COMMAND_STOP | EventGroupBits::COMMAND_PAUSE_MODELS |
+                 EventGroupBits::COMMAND_RESET_RING_BUFFER)) {
+              break;  // handle the command at the top of the outer loop instead of after the backlog
+            }
           }
         }
       }
