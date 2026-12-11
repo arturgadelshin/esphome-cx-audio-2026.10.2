@@ -32,6 +32,7 @@ DEPENDENCIES = ["i2s_audio"]
 
 CONF_ADC_PIN = "adc_pin"
 CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
+CONF_PREROLL = "preroll"
 
 I2SAudioMicrophone = i2s_audio_ns.class_(
     "I2SAudioMicrophone", I2SAudioIn, microphone.Microphone, cg.Component
@@ -103,6 +104,13 @@ BASE_SCHEMA = microphone.MICROPHONE_SCHEMA.extend(
     ).extend(
         {
             cv.Optional(CONF_CORRECT_DC_OFFSET, default=False): cv.boolean,
+            # Pre-roll: how many milliseconds of audio recorded before the activation (wake word)
+            # are sent to the listeners the next time the microphone's consumer changes.
+            # 0 (default) = disabled. The ring buffer lives in PSRAM.
+            # Armed by calling id(<mic>).arm_preroll() from the on_wake_word_detected
+            # automation before voice_assistant.start; the replay starts when the new listener
+            # calls start() (or the old one leaves).
+            cv.Optional(CONF_PREROLL, default="0ms"): cv.positive_time_period_milliseconds,
         }
     )
 ).extend(cv.COMPONENT_SCHEMA)
@@ -157,3 +165,4 @@ async def to_code(config: ConfigType) -> None:
         cg.add(var.set_pdm_dsr(config[CONF_PDM_DSR]))
 
     cg.add(var.set_correct_dc_offset(config[CONF_CORRECT_DC_OFFSET]))
+    cg.add(var.set_preroll(config[CONF_PREROLL]))
