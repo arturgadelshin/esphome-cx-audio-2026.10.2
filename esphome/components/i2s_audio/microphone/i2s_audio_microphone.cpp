@@ -40,6 +40,9 @@ static const size_t TASK_STACK_SIZE = 4096;
 // PSRAM but still needs headroom on the stack.
 static const size_t TASK_STACK_SIZE_AEC = 8192;
 static const ssize_t TASK_PRIORITY = 23;
+// Core for the microphone task when it runs the echo canceller (see loop()). Core 1 is
+// left to loop_task, the media pipeline and the wake word inference.
+static const BaseType_t AEC_TASK_CORE = 0;
 
 static const char *const TAG = "i2s_audio.microphone";
 
@@ -683,8 +686,21 @@ void I2SAudioMicrophone::loop() {
 
       if (this->task_handle_ == nullptr) {
         const size_t stack_size = (this->aec_ != nullptr) ? TASK_STACK_SIZE_AEC : TASK_STACK_SIZE;
-        xTaskCreate(I2SAudioMicrophone::mic_task, "mic_task", stack_size, (void *) this, TASK_PRIORITY,
-                    &this->task_handle_);
+        if (this->aec_ != nullptr) {
+          // With the echo canceller this task spends several ms of every 16 ms frame in
+          // speex_echo_cancellation() at the highest application priority. An unpinned
+          // task is placed by the SMP scheduler on the core running the *lowest*
+          // priority task - the one with the media pipeline (decode/read, prio 1) and
+          // loop_task - and starves them, which surfaces as the speaker's ring buffer
+          // running dry (audible gaps in long playback) and "took a long time" warnings.
+          // Keep it on core 0 next to Wi-Fi (same priority, bursty, tolerant to a few ms
+          // of delay) and leave core 1 to the audio pipeline, wake word and loop.
+          xTaskCreatePinnedToCore(I2SAudioMicrophone::mic_task, "mic_task", stack_size, (void *) this, TASK_PRIORITY,
+                                  &this->task_handle_, AEC_TASK_CORE);
+        } else {
+          xTaskCreate(I2SAudioMicrophone::mic_task, "mic_task", stack_size, (void *) this, TASK_PRIORITY,
+                      &this->task_handle_);
+        }
 
         if (this->task_handle_ == nullptr) {
           ESP_LOGE(TAG, "Task failed to start, retrying in 1 second");

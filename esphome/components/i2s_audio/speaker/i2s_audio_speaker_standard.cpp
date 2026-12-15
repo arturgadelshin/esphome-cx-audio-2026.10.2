@@ -182,6 +182,10 @@ void I2SAudioSpeaker::run_speaker_task() {
     bool resync_needed = false;
     // Real frames consumed from the ring buffer that never reached a write record
     uint32_t unrecorded_frames = 0;
+    // Underrun diagnostics (see the loop body)
+    uint32_t gap_frames = 0;      // silence frames inserted after the first real audio
+    uint32_t gap_buffers = 0;     // of them, DMA buffers that were entirely silence
+    bool stream_data_seen = false;
 
     xEventGroupSetBits(this->event_group_, SpeakerEventGroupBits::TASK_RUNNING);
 
@@ -340,6 +344,34 @@ void I2SAudioSpeaker::run_speaker_task() {
         unrecorded_frames += real_frames_total;
         resync_needed = true;
         continue;
+      }
+
+      // Underrun diagnostics: silence is written below wherever the source had no audio
+      // ready. That is normal at the end of a stream (the ring buffer drains), but in
+      // the middle of one it is an audible gap - the decoder/mixer chain is not keeping
+      // up (starved by higher-priority tasks) or the source stalled. Count the inserted
+      // silence and report it once real audio fills a whole buffer again, or when the
+      // source stays behind for a long time. Padding before the first real audio
+      // (stream start-up) is not counted.
+      if (!this->pause_state_) {
+        const uint32_t padded_frames = frames_per_dma_buffer - real_frames_total;
+        if (real_frames_total > 0) {
+          stream_data_seen = true;
+        }
+        if (stream_data_seen && (padded_frames > 0)) {
+          gap_frames += padded_frames;
+          gap_buffers += (real_frames_total == 0) ? 1 : 0;
+        }
+        const bool resumed = (real_frames_total == frames_per_dma_buffer) && (gap_frames > 0);
+        const bool large_gap = gap_frames >= (frames_per_dma_buffer * 50);  // >= 500 ms of inserted silence
+        if (resumed || large_gap) {
+          ESP_LOGW(TAG, "Ring buffer ran dry: %u ms of silence inserted (%u whole DMA buffer%s) - the source is not "
+                         "keeping up",
+                   static_cast<unsigned>(this->current_stream_info_.frames_to_microseconds(gap_frames) / 1000),
+                   static_cast<unsigned>(gap_buffers), (gap_buffers == 1) ? "" : "s");
+          gap_frames = 0;
+          gap_buffers = 0;
+        }
       }
 
       const size_t silence_bytes = dma_buffer_bytes - bytes_written_total;
