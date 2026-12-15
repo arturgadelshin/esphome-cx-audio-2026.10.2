@@ -15,6 +15,11 @@
 
 #include "esphome/components/audio/audio.h"
 
+#ifdef USE_AEC
+#include "esphome/components/aec/aec.h"
+#include <esp_timer.h>
+#endif
+
 namespace esphome::i2s_audio {
 
 static const UBaseType_t MAX_LISTENERS = 16;
@@ -31,6 +36,9 @@ static const uint32_t PREROLL_ARM_EXPIRE_MS = 5000;
 static const uint32_t PREROLL_SILENCE_PREFIX_MS = 500;
 
 static const size_t TASK_STACK_SIZE = 4096;
+// The echo canceller (SpeexDSP) runs in the microphone task: it keeps its state in
+// PSRAM but still needs headroom on the stack.
+static const size_t TASK_STACK_SIZE_AEC = 8192;
 static const ssize_t TASK_PRIORITY = 23;
 
 static const char *const TAG = "i2s_audio.microphone";
@@ -327,6 +335,14 @@ void I2SAudioMicrophone::mic_task(void *params) {
         samples.resize(bytes_to_read);
         size_t bytes_read = this_microphone->read_(samples.data(), bytes_to_read, 2 * READ_DURATION_MS);
         samples.resize(bytes_read);
+#ifdef USE_AEC
+        if ((this_microphone->aec_ != nullptr) && (bytes_read > 0)) {
+          // Echo cancellation on the raw frame. The time stamp is taken right after
+          // the read returned, i.e. no later than the last sample of the frame was captured.
+          this_microphone->aec_->process_microphone_data(samples.data(), bytes_read, this_microphone->audio_stream_info_,
+                                                         esp_timer_get_time());
+        }
+#endif
         if (this_microphone->correct_dc_offset_) {
           this_microphone->fix_dc_offset_(samples);
         }
@@ -666,7 +682,8 @@ void I2SAudioMicrophone::loop() {
       }
 
       if (this->task_handle_ == nullptr) {
-        xTaskCreate(I2SAudioMicrophone::mic_task, "mic_task", TASK_STACK_SIZE, (void *) this, TASK_PRIORITY,
+        const size_t stack_size = (this->aec_ != nullptr) ? TASK_STACK_SIZE_AEC : TASK_STACK_SIZE;
+        xTaskCreate(I2SAudioMicrophone::mic_task, "mic_task", stack_size, (void *) this, TASK_PRIORITY,
                     &this->task_handle_);
 
         if (this->task_handle_ == nullptr) {

@@ -102,6 +102,9 @@ venv-*/
 !.vscode/tasks.json
 CMakeListsPrivate.txt
 CMakeLists.txt
+# ...except the ESP-IDF components shipped by this fork (cx_audio_sdk, aec's SpeexDSP):
+# their CMakeLists.txt are sources, not generated build files.
+!esphome/components/*/idf/**/CMakeLists.txt
 
 # User-specific stuff:
 .idea/**/workspace.xml

@@ -20,6 +20,7 @@ from .. import (
     CONF_PDM,
     CONF_PDM_DSR,
     CONF_RIGHT,
+    CONF_STEREO,
     I2SAudioIn,
     i2s_audio_component_schema,
     i2s_audio_ns,
@@ -33,6 +34,7 @@ DEPENDENCIES = ["i2s_audio"]
 CONF_ADC_PIN = "adc_pin"
 CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
 CONF_PREROLL = "preroll"
+CONF_AEC = "aec"
 
 I2SAudioMicrophone = i2s_audio_ns.class_(
     "I2SAudioMicrophone", I2SAudioIn, microphone.Microphone, cg.Component
@@ -95,6 +97,34 @@ def _set_stream_limits(config: ConfigType) -> ConfigType:
     return config
 
 
+def _validate_aec_id(value):
+    # Lazy import: the `aec` component is only importable when it is among the
+    # loaded (external) components, i.e. when the user actually configures it.
+    try:
+        from esphome.components.aec import AECComponent
+    except ImportError:
+        if value == cv.SCHEMA_EXTRACT:
+            return cg.Component  # the UI editor only needs "some" id type
+        raise cv.Invalid(
+            "The 'aec' component is not available; add 'aec' to external_components"
+        ) from None
+    return cv.use_id(AECComponent)(value)
+
+
+def _validate_aec_settings(config: ConfigType) -> ConfigType:
+    if CONF_AEC not in config:
+        return config
+    # The canceller works on 16 kHz mono int16 frames of 256 samples (16 ms);
+    # 32-bit I2S slots are accepted with the sample in the upper 16 bits.
+    if config[CONF_SAMPLE_RATE] != 16000:
+        raise cv.Invalid(f"{CONF_AEC} requires {CONF_SAMPLE_RATE}: 16000")
+    if config[CONF_BITS_PER_SAMPLE] not in (16, 32):
+        raise cv.Invalid(f"{CONF_AEC} requires bits_per_sample: 16bit or 32bit")
+    if config[CONF_CHANNEL] == CONF_STEREO:
+        raise cv.Invalid(f"{CONF_AEC} requires a mono channel ({CONF_LEFT} or {CONF_RIGHT})")
+    return config
+
+
 BASE_SCHEMA = microphone.MICROPHONE_SCHEMA.extend(
     i2s_audio_component_schema(
         I2SAudioMicrophone,
@@ -111,6 +141,10 @@ BASE_SCHEMA = microphone.MICROPHONE_SCHEMA.extend(
             # automation before voice_assistant.start; the replay starts when the new listener
             # calls start() (or the old one leaves).
             cv.Optional(CONF_PREROLL, default="0ms"): cv.positive_time_period_milliseconds,
+            # Acoustic echo cancellation with a software reference (component `aec`):
+            # the echo of the device's own speech is removed from the microphone
+            # right after the I2S read, before the pre-roll and the listeners.
+            cv.Optional(CONF_AEC): _validate_aec_id,
         }
     )
 ).extend(cv.COMPONENT_SCHEMA)
@@ -139,6 +173,7 @@ CONFIG_SCHEMA = cv.All(
     _validate_channel,
     _set_num_channels_from_config,
     _set_stream_limits,
+    _validate_aec_settings,
     validate_mclk_divisible_by_3,
 )
 
@@ -166,3 +201,9 @@ async def to_code(config: ConfigType) -> None:
 
     cg.add(var.set_correct_dc_offset(config[CONF_CORRECT_DC_OFFSET]))
     cg.add(var.set_preroll(config[CONF_PREROLL]))
+
+    if CONF_AEC in config:
+        from esphome.components.aec import AECComponent  # noqa: F401  (validated above)
+
+        aec = await cg.get_variable(config[CONF_AEC])
+        cg.add(var.set_aec(aec))

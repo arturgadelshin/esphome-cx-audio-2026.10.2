@@ -17,6 +17,10 @@ namespace esphome::speaker_tap {
 /// mixer-входом (announcement_pipeline), поэтому видит ровно то аудио,
 /// которое устройство играет в ответ (announce/TTS), независимо от
 /// физического динамика.
+///
+/// Дополнительно тап отдаёт «сырой» PCM подписчикам (add_raw_data_callback):
+/// так AEC (компонент aec) получает программный референс того, что уходит в
+/// динамик. Тап для этого ставится после микшера, перед физическим спикером.
 class SpeakerTap : public speaker::Speaker, public Component {
  public:
   void setup() override;
@@ -42,6 +46,21 @@ class SpeakerTap : public speaker::Speaker, public Component {
 
   void set_output_speaker(speaker::Speaker *output) { this->output_speaker_ = output; }
 
+  /// Подписка на сырой PCM: вызывается после того, как чанк принят выходом
+  /// (data/length — ровно принятые байты), timestamp_us — время возврата из
+  /// play() выхода, stream_info — формат этих данных (его устанавливает
+  /// микшер во время выполнения, поэтому он передаётся с каждым чанком).
+  /// Вызывается из задачи источника (микшера), обработчик должен быть быстрым.
+  template<typename F> void add_raw_data_callback(F &&callback) {
+    this->raw_data_callbacks_.add(std::forward<F>(callback));
+  }
+
+  /// Подписка на события выхода: start() — начался новый поток (также если play()
+  /// запустил остановленный выход сам), stop() — данные в кольце/DMA отброшены.
+  /// Вызываются в контексте источника (того, кто вызвал start()/play()/stop()).
+  template<typename F> void add_start_callback(F &&callback) { this->start_callbacks_.add(std::forward<F>(callback)); }
+  template<typename F> void add_stop_callback(F &&callback) { this->stop_callbacks_.add(std::forward<F>(callback)); }
+
   /// RMS последнего PCM-чанка в единицах int16 (0..32768)
   float get_level() const { return this->level_; }
   /// Свежие данные были за последние ~350 мс?
@@ -51,6 +70,10 @@ class SpeakerTap : public speaker::Speaker, public Component {
 
  protected:
   speaker::Speaker *output_speaker_{nullptr};
+
+  CallbackManager<void(const uint8_t *, size_t, int64_t, const audio::AudioStreamInfo &)> raw_data_callbacks_{};
+  CallbackManager<void()> start_callbacks_{};
+  CallbackManager<void()> stop_callbacks_{};
 
   float level_{0.0f};
   uint32_t last_data_ms_{0};

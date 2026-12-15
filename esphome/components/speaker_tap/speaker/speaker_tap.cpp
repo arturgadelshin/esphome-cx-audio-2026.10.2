@@ -5,6 +5,7 @@
 #include "esphome/core/log.h"
 
 #include <cmath>
+#include <esp_timer.h>
 
 namespace esphome::speaker_tap {
 
@@ -59,18 +60,32 @@ size_t SpeakerTap::play(const uint8_t *data, size_t length, TickType_t ticks_to_
     }
   }
 
-  return this->output_speaker_->play(data, length, ticks_to_wait);
+  const bool was_stopped = this->output_speaker_->is_stopped();
+  const size_t written = this->output_speaker_->play(data, length, ticks_to_wait);
+
+  if ((written > 0) && (this->raw_data_callbacks_.size() > 0)) {
+    // Референс для AEC: принятые выходом байты и время возврата (конец чанка).
+    this->raw_data_callbacks_.call(data, written, esp_timer_get_time(), this->audio_stream_info_);
+  }
+  if (was_stopped && !this->output_speaker_->is_stopped()) {
+    // play() запустил остановленный выход сам — с точки зрения подписчиков это start() нового потока
+    this->start_callbacks_.call();
+  }
+
+  return written;
 }
 
 void SpeakerTap::start() {
   this->state_ = speaker::STATE_RUNNING;
   this->output_speaker_->start();
+  this->start_callbacks_.call();
 }
 
 void SpeakerTap::stop() {
   this->state_ = speaker::STATE_STOPPED;
   this->level_ = 0.0f;
   this->last_data_ms_ = 0;
+  this->stop_callbacks_.call();
   this->output_speaker_->stop();
 }
 

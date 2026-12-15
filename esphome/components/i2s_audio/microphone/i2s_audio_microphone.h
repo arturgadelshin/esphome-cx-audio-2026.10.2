@@ -14,6 +14,10 @@
 
 #include <atomic>
 
+namespace esphome::aec {
+class AECComponent;
+}
+
 namespace esphome::i2s_audio {
 
 class I2SAudioMicrophone final : public I2SAudioIn, public microphone::Microphone, public Component {
@@ -26,6 +30,10 @@ class I2SAudioMicrophone final : public I2SAudioIn, public microphone::Microphon
   void loop() override;
 
   void set_correct_dc_offset(bool correct_dc_offset) { this->correct_dc_offset_ = correct_dc_offset; }
+
+  /// Acoustic echo cancellation (component ``aec``): the canceller is applied to every
+  /// frame right after the I2S read, before the DC offset correction and the pre-roll.
+  void set_aec(aec::AECComponent *aec) { this->aec_ = aec; }
 
   void set_din_pin(int8_t pin) { this->din_pin_ = (gpio_num_t) pin; }
 
@@ -92,6 +100,7 @@ class I2SAudioMicrophone final : public I2SAudioIn, public microphone::Microphon
 
   bool pdm_{false};
   bool correct_dc_offset_;
+  aec::AECComponent *aec_{nullptr};
   bool locked_driver_{false};
   int32_t dc_offset_prev_input_{0};
   int32_t dc_offset_prev_output_;
