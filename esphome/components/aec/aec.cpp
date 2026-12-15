@@ -254,7 +254,7 @@ void AECComponent::allocate_() {
   this->fifo_ = static_cast<int16_t *>(psram_calloc(FIFO_SIZE * sizeof(int16_t)));
 
   this->resampler_ = new (std::nothrow) ReferenceResampler();
-  // Длина фильтра в сэмплах: мс × (RATE / 1000) — 256 мс = 4096 отводов. Speex
+  // Длина фильтра в сэмплах: мс × (RATE / 1000) — 128 мс = 2048 отводов. Speex
   // округляет её вверх до целого числа кадров (блоков MDF); те же блоки
   // использует диагностика (импульсная характеристика).
   const uint32_t filter_taps = this->filter_length_ms_ * RATE / 1000;
@@ -504,19 +504,22 @@ void AECComponent::drop_reference_chunk_(size_t frames) {
 // Микрофон (задача микрофона)
 // ---------------------------------------------------------------------------
 
-size_t AECComponent::copy_reference_(int64_t end_time_us, int16_t *out) {
+size_t AECComponent::copy_reference_(int64_t end_time_us, int16_t *out, size_t &starved) {
   PlayAnchor anchor;
   int64_t write_pos;
+  int64_t stream_start;
   {
     MuxGuard lock(this->anchor_mux_);
     anchor = this->anchor_;
     write_pos = this->fifo_write_pos_;
+    stream_start = this->stream_start_pos_;
   }
 
+  memset(out, 0, FRAME * sizeof(int16_t));
+  starved = 0;
   if (!anchor.valid) {
     // Спикер ещё не подтвердил ни одного кадра этого потока (или молчит) —
     // время звучания неизвестно, референс = тишина. Это штатное состояние, не пропуск.
-    memset(out, 0, FRAME * sizeof(int16_t));
     return 0;
   }
 
@@ -529,15 +532,20 @@ size_t AECComponent::copy_reference_(int64_t end_time_us, int16_t *out) {
   size_t missed = 0;
   for (int i = 0; i < FRAME; i++) {
     const int64_t p = start_pos + i;
-    if ((p < 0) || (p >= write_pos)) {
-      out[i] = 0;  // ещё не принята спикером (или позиция до старта FIFO)
-      missed++;
-    } else if (p < oldest) {
-      out[i] = 0;  // уже перезаписано — ничего достоверного
-      missed++;
-    } else {
-      out[i] = this->fifo_[p & FIFO_MASK];
+    if (p < stream_start) {
+      continue;  // до начала текущего потока (после stop() выхода) — не звучало
     }
+    if (p >= write_pos) {
+      // Спикер ещё не принял (кольцо/DMA не заполнены — рывок микшера, underrun или
+      // конец потока): он выводит тишину, и референс — правильно — тишина.
+      starved++;
+      continue;
+    }
+    if (p < oldest) {
+      missed++;  // уже перезаписано — таймлайн отстал больше чем на 1 с
+      continue;
+    }
+    out[i] = this->fifo_[p & FIFO_MASK];
   }
   return missed;
 }
@@ -576,10 +584,12 @@ void AECComponent::process_microphone_data(uint8_t *data, size_t length, const a
     }
   }
 
-  const size_t missed = this->copy_reference_(frame_end_time_us, this->ref_frame_);
-  if (missed > 0) {
+  size_t starved = 0;
+  const size_t missed = this->copy_reference_(frame_end_time_us, this->ref_frame_, starved);
+  if ((missed > 0) || (starved > 0)) {
     MuxGuard lock(this->stats_mux_);
     this->stats_.ref_missed_samples += missed;
+    this->stats_.ref_starved_samples += starved;
   }
 
   if (!this->process_frame_(mic, frame_end_time_us)) {
@@ -617,15 +627,18 @@ bool AECComponent::process_frame_(int16_t *frame, int64_t frame_end_time_us) {
   uint64_t ref_energy = 0;
   uint64_t mic_energy = 0;
   for (int i = 0; i < FRAME; i++) {
-    ref_energy += static_cast<int64_t>(ref[i]) * ref[i];
-    mic_energy += static_cast<int64_t>(frame[i]) * frame[i];
+    // Произведение 32-битное (int16 × int16 не переполняет int32), накопитель 64-битный:
+    // (int64) × int16 — это __muldi3 (~50 тактов) на каждый сэмпл
+    ref_energy += static_cast<uint64_t>(static_cast<int32_t>(ref[i]) * ref[i]);
+    mic_energy += static_cast<uint64_t>(static_cast<int32_t>(frame[i]) * frame[i]);
   }
   const bool far_end_active = ref_energy >= FAR_END_FRAME_ENERGY;
 
   // Референс ровно нулевой третий кадр подряд (и далее): MDF не нужен — за два
   // кадра (окно N = 512) фильтр «сливает» остатки предыдущего референса, а с
   // нулевым far-end его выход совпадает со входом. Кадр остаётся нетронутым.
-  // Экономит ~2–4 мс CPU на кадр, пока спикер молчит (почти всё время).
+  // Экономит всё время фильтра (десятки процентов бюджета задачи микрофона),
+  // пока спикер молчит — а это почти всё время.
   if (ref_energy == 0) {
     if (++this->silent_ref_streak_ > 2) {
       MuxGuard lock(this->stats_mux_);
@@ -644,7 +657,7 @@ bool AECComponent::process_frame_(int16_t *frame, int64_t frame_end_time_us) {
   uint64_t out_energy = 0;
   if (far_end_active) {
     for (int i = 0; i < FRAME; i++) {
-      out_energy += static_cast<int64_t>(frame[i]) * frame[i];
+      out_energy += static_cast<uint64_t>(static_cast<int32_t>(frame[i]) * frame[i]);
     }
   }
 
@@ -725,6 +738,7 @@ void AECComponent::report_diagnostics_(uint32_t now_ms) {
   }
   const uint32_t far_frames = s.frames_far_end;
   const uint32_t missed = s.ref_missed_samples;
+  const uint32_t starved = s.ref_starved_samples;
   const uint32_t skipped = s.frames_skipped;
   const uint32_t max_process_us = s.max_process_us;
   // Доля бюджета задачи микрофона (кадр = 16 мс), занятая фильтром
@@ -735,8 +749,12 @@ void AECComponent::report_diagnostics_(uint32_t now_ms) {
   const double sum_out_far = static_cast<double>(s.sum_out_far_energy);
 
   const float ref_rms = std::sqrt(sum_ref / (static_cast<double>(frames) * FRAME));
+  // RMS микрофона в кадрах с активным референсом: если он на уровне шума при
+  // громком ref_rms — микрофон не слышит спикер, и ERLE ничего не значит.
+  float mic_rms = 0.0f;
   float erle = 0.0f;
   if (far_frames > 0) {
+    mic_rms = std::sqrt(sum_mic_far / (static_cast<double>(far_frames) * FRAME));
     erle = 10.0f * log10f((sum_mic_far + 1.0) / (sum_out_far + 1.0));
     this->erle_db_x10_ = static_cast<int32_t>(lroundf(erle * 10.0f));
   }
@@ -746,27 +764,31 @@ void AECComponent::report_diagnostics_(uint32_t now_ms) {
 
   if (far_frames > 0) {
     ESP_LOGI(TAG,
-             "AEC: frames=%u far_end=%u ref_rms=%.0f ERLE=%.1f dB | echo delay: correlation=%d ms (q=%.2f) filter=%d ms"
-             " | cpu=%.0f%% max=%u us | ref_missed=%u skipped=%u passthrough=%u",
-             static_cast<unsigned>(frames), static_cast<unsigned>(far_frames), ref_rms, erle, delay_corr,
+             "AEC: frames=%u far_end=%u ref_rms=%.0f mic_rms=%.0f ERLE=%.1f dB | echo delay: correlation=%d ms (q=%.2f)"
+             " filter=%d ms | cpu=%.0f%% max=%u us | ref_missed=%u starved=%u skipped=%u passthrough=%u",
+             static_cast<unsigned>(frames), static_cast<unsigned>(far_frames), ref_rms, mic_rms, erle, delay_corr,
              quality / 100.0f, delay_filter, cpu_percent, static_cast<unsigned>(max_process_us),
-             static_cast<unsigned>(missed), static_cast<unsigned>(skipped), static_cast<unsigned>(passthrough));
+             static_cast<unsigned>(missed), static_cast<unsigned>(starved), static_cast<unsigned>(skipped),
+             static_cast<unsigned>(passthrough));
   } else {
-    ESP_LOGD(TAG, "AEC: frames=%u far_end=0 ref_rms=%.0f | cpu=%.0f%% max=%u us | ref_missed=%u skipped=%u passthrough=%u",
+    ESP_LOGD(TAG, "AEC: frames=%u far_end=0 ref_rms=%.0f | cpu=%.0f%% max=%u us | ref_missed=%u starved=%u skipped=%u "
+                  "passthrough=%u",
              static_cast<unsigned>(frames), ref_rms, cpu_percent, static_cast<unsigned>(max_process_us),
-             static_cast<unsigned>(missed), static_cast<unsigned>(skipped), static_cast<unsigned>(passthrough));
+             static_cast<unsigned>(missed), static_cast<unsigned>(starved), static_cast<unsigned>(skipped),
+             static_cast<unsigned>(passthrough));
   }
   if (missed > 0) {
-    ESP_LOGW(TAG, "%u reference samples were unavailable (not yet accepted by the speaker, or overwritten); "
+    ESP_LOGW(TAG, "%u reference samples had already been overwritten in the FIFO (timeline over %u ms behind); "
                   "echo cannot be cancelled there",
-             static_cast<unsigned>(missed));
+             static_cast<unsigned>(missed), static_cast<unsigned>(FIFO_SIZE / (RATE / 1000)));
   }
   if (skipped > 0) {
     ESP_LOGW(TAG, "%u microphone frames had unexpected size and were not processed", static_cast<unsigned>(skipped));
   }
 
-  // Запуск новой корреляции — только если в истории есть эхо
-  if (far_frames > 0) {
+  // Запуск новой корреляции — только если в истории есть эхо и предыдущая не идёт
+  // (иначе при медленном loop она перезапускалась бы каждые 2 с и никогда не заканчивалась)
+  if ((far_frames > 0) && !this->corr_active_) {
     this->corr_lag_ = CORR_MIN_LAG - 1;
     this->corr_active_ = true;
   }
@@ -818,7 +840,9 @@ void AECComponent::correlation_step_() {
     this->corr_best_ = -1.0;
   }
 
-  // Шаг 2: пачка лагов: c(lag) = Σ mic[n] · ref[n - lag]  (lag > 0 — эхо позже референса)
+  // Шаг 2: пачка лагов: c(lag) = Σ mic[n] · ref[n - lag]  (lag > 0 — эхо позже референса).
+  // Произведение — 32-битное (одно умножение), накопитель 64-битный: int64 × int16
+  // в Speex-стиле — это __muldi3 (~50 тактов на MAC), шаг стоил бы ~17 мс на loop-задаче.
   int32_t lag = this->corr_lag_;
   const int32_t lag_end = std::min(lag + CORR_LAGS_PER_STEP, CORR_MAX_LAG + 1);
   for (; lag < lag_end; lag++) {
@@ -826,7 +850,7 @@ void AECComponent::correlation_step_() {
     const int32_t n_end = std::min(static_cast<int32_t>(CORR_WINDOW), static_cast<int32_t>(CORR_WINDOW) + lag);
     int64_t sum = 0;
     for (int32_t n = n_start; n < n_end; n++) {
-      sum += static_cast<int64_t>(mic[n]) * ref[n - lag];
+      sum += static_cast<int64_t>(static_cast<int32_t>(mic[n]) * ref[n - lag]);
     }
     if (sum > this->corr_best_) {
       this->corr_best_ = static_cast<double>(sum);

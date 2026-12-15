@@ -57,10 +57,12 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(AECComponent),
             # speaker_tap after the mixer (before the physical speaker)
             cv.Required(CONF_REFERENCE_TAP): cv.use_id(SpeakerTap),
-            # Length of the modelled echo path: speaker ring buffer + DMA +
-            # codec/mic latency. Longer = more CPU/PSRAM (every 16 ms of filter
-            # is one more MDF partition).
-            cv.Optional(CONF_FILTER_LENGTH_MS, default=256): cv.int_range(16, 512),
+            # Length of the modelled echo path after the playback anchor (the speaker
+            # reports when each buffer actually sounds, so its ring buffer and DMA
+            # latency are already excluded): codec/mic latency + acoustic tail.
+            # Longer = more CPU/PSRAM (every 16 ms of filter is one more MDF
+            # partition, which also streams through PSRAM every frame).
+            cv.Optional(CONF_FILTER_LENGTH_MS, default=128): cv.int_range(16, 512),
             # How much *later* the reference is fed relative to the microphone
             # frame: shifts the reference window back by this many ms so the
             # filter does not spend taps on pure delay. Must stay below the

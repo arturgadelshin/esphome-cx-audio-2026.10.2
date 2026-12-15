@@ -98,8 +98,11 @@ class AECComponent : public Component {
   /// Якорь недействителен до следующего подтверждения спикера (референс = тишина).
   void invalidate_anchor_();
   /// Копирует референс окна [end_time_us - 16 мс, end_time_us) в out (256 сэмплов);
-  /// чего в FIFO нет — тишина. Возвращает число сэмплов вне FIFO.
-  size_t copy_reference_(int64_t end_time_us, int16_t *out);
+  /// чего в FIFO нет — тишина. Возвращает число сэмплов, которых там уже нет
+  /// (перезаписаны — таймлайн отстал более чем на ёмкость FIFO); в ``starved``
+  /// — сколько сэмплов окна спикер ещё не принял (микшер не успел / конец потока:
+  /// спикер в это время выводит тишину, так что референс — правильно — нулевой).
+  size_t copy_reference_(int64_t end_time_us, int16_t *out, size_t &starved);
   /// Обрабатывает один кадр микрофона (256 сэмплов) с референсом ref_frame_.
   /// Возвращает false, если кадр оставлен нетронутым (нулевой референс).
   bool process_frame_(int16_t *frame_inout, int64_t frame_end_time_us);
@@ -116,7 +119,7 @@ class AECComponent : public Component {
 
   speaker_tap::SpeakerTap *reference_tap_{nullptr};
 
-  uint32_t filter_length_ms_{256};
+  uint32_t filter_length_ms_{128};
   uint32_t reference_delay_ms_{0};
   bool diagnostics_{true};
   uint32_t diagnostic_interval_ms_{2000};
@@ -186,7 +189,8 @@ class AECComponent : public Component {
     uint32_t frames_processed{0};
     uint32_t frames_passthrough{0};  // кадры с нулевым референсом (фильтр не запускался)
     uint32_t frames_far_end{0};
-    uint32_t ref_missed_samples{0};
+    uint32_t ref_missed_samples{0};   // перезаписано в FIFO (таймлайн отстал > 1 с)
+    uint32_t ref_starved_samples{0};  // спикер ещё не принял (underrun / конец потока)
     uint32_t frames_skipped{0};
     uint32_t max_process_us{0};
   };
@@ -210,12 +214,15 @@ class AECComponent : public Component {
   int32_t *impulse_response_{nullptr};  // M * FRAME (задача микрофона)
 
   // Пошаговая кросс-корреляция: децимация ×4 (4 кГц, 1 сэмпл = 0.25 мс),
-  // окно 0.5 с, лаги -100..1600 сэмплов (-25..400 мс).
+  // окно 0.5 с, лаги -100..800 сэмплов (-25..200 мс). Отрицательный лаг (эхо раньше
+  // референса) физически невозможен — он ловит референс, поданный слишком поздно.
   static constexpr size_t CORR_DECIM = 4;
   static constexpr size_t CORR_WINDOW = 8000 / CORR_DECIM;  // 2000 сэмплов = 0.5 с
   static constexpr int32_t CORR_MIN_LAG = -100;
-  static constexpr int32_t CORR_MAX_LAG = 1600;
-  static constexpr int32_t CORR_LAGS_PER_STEP = 40;
+  static constexpr int32_t CORR_MAX_LAG = 800;
+  // За один вызов loop(): 50 лагов × 2000 MAC (32-битные умножения, накопитель
+  // int64) ≈ 2–4 мс на задаче loop; весь поиск — 18 шагов
+  static constexpr int32_t CORR_LAGS_PER_STEP = 50;
   int16_t *corr_ref_{nullptr};
   int16_t *corr_mic_{nullptr};
   int32_t corr_lag_{CORR_MIN_LAG};  // текущий лаг; CORR_MIN_LAG-1 — окно ещё не скопировано

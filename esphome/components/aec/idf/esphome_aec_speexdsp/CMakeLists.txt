@@ -26,4 +26,10 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     "-include" "${CMAKE_CURRENT_LIST_DIR}/config.h"
     # Upstream code, compiled as-is: keep its warnings non-fatal.
     -Wno-error
+    # ESPHome builds everything with -Os; for the FFT / block LMS kernels of
+    # the echo canceller this costs a multiple of the run time (measured on an
+    # ESP32-S3: 12-15 ms per 16 ms frame with -Os). The component is pure
+    # numeric code without templates, so -O2 only makes it faster.
+    -O2
+    -fno-math-errno
 )
