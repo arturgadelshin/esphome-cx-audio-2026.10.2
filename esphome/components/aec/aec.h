@@ -74,6 +74,12 @@ class AECComponent : public Component {
   static constexpr int RATE = 16000;
 
   void allocate_();
+  /// Оценка размера состояния Speex MDF (байты) для заданного числа блоков.
+  static size_t speex_state_bytes_estimate_(int partitions);
+  /// true, если блок такого размера можно взять целиком (PSRAM, затем SRAM).
+  /// Speex аллокации не проверяет, поэтому перед speex_echo_state_init убеждаемся,
+  /// что память есть — иначе он пишет по NULL и устройство падает.
+  bool speex_memory_ok_(int partitions);
   /// Приёмник референса: вызывается тапом из задачи источника (микшера).
   void push_reference_(const uint8_t *data, size_t length, int64_t end_time_us, const audio::AudioStreamInfo &stream_info);
   /// Настраивает ресемплер под формат потока (вызывается из задачи источника).

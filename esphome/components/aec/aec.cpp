@@ -227,14 +227,47 @@ void AECComponent::setup() {
   }
 }
 
+size_t AECComponent::speex_state_bytes_estimate_(int partitions) {
+  // float, C = K = 1, TWO_PATH: на каждый блок 16 мс — X (N int16), W (N float) и
+  // foreground (N int16) = 4 КБ; ещё ~32 КБ — FFT-таблицы и рабочие буферы.
+  return static_cast<size_t>(partitions) * 4096 + 32768;
+}
+
+bool AECComponent::speex_memory_ok_(int partitions) {
+  // Speex не проверяет результаты speex_alloc: при нехватке памяти он пишет по
+  // NULL (StoreProhibited внутри speex_echo_state_init_mc). Пробуем взять оценку
+  // целиком теми же heap'ами, что и speex_alloc в config.h: сначала PSRAM,
+  // затем SRAM. Успешная проба одним блоком гарантирует и отдельные, меньшие.
+  const size_t need = speex_state_bytes_estimate_(partitions);
+  const uint32_t caps_list[] = {MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT};
+  for (const uint32_t caps : caps_list) {
+    void *probe = heap_caps_malloc(need, caps);
+    if (probe != nullptr) {
+      heap_caps_free(probe);
+      return true;
+    }
+  }
+  return false;
+}
+
 void AECComponent::allocate_() {
   this->fifo_ = static_cast<int16_t *>(psram_calloc(FIFO_SIZE * sizeof(int16_t)));
 
   this->resampler_ = new (std::nothrow) ReferenceResampler();
-  this->filter_partitions_ = (this->filter_length_ms_ * RATE + FRAME - 1) / FRAME;
+  // Длина фильтра в сэмплах: мс × (RATE / 1000) — 256 мс = 4096 отводов. Speex
+  // округляет её вверх до целого числа кадров (блоков MDF); те же блоки
+  // использует диагностика (импульсная характеристика).
+  const uint32_t filter_taps = this->filter_length_ms_ * RATE / 1000;
+  this->filter_partitions_ = static_cast<int>((filter_taps + FRAME - 1) / FRAME);
 
   if ((this->fifo_ != nullptr) && (this->resampler_ != nullptr)) {
-    this->echo_state_ = speex_echo_state_init(FRAME, this->filter_length_ms_ * RATE);
+    if (!this->speex_memory_ok_(this->filter_partitions_)) {
+      ESP_LOGE(TAG, "Not enough free memory for a %u ms filter (%d partitions, ~%u bytes) - AEC disabled",
+               static_cast<unsigned>(this->filter_length_ms_), this->filter_partitions_,
+               static_cast<unsigned>(speex_state_bytes_estimate_(this->filter_partitions_)));
+      return;
+    }
+    this->echo_state_ = speex_echo_state_init(FRAME, static_cast<int>(filter_taps));
     if (this->echo_state_ != nullptr) {
       int rate = RATE;  // по умолчанию speex считает, что 8 кГц
       speex_echo_ctl(this->echo_state_, SPEEX_ECHO_SET_SAMPLING_RATE, &rate);
@@ -266,7 +299,7 @@ void AECComponent::allocate_() {
 void AECComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "AEC (software reference, SpeexDSP MDF):");
   ESP_LOGCONFIG(TAG, "  Filter length: %u ms (%u taps, %d partitions)", static_cast<unsigned>(this->filter_length_ms_),
-                static_cast<unsigned>(this->filter_length_ms_ * RATE), this->filter_partitions_);
+                static_cast<unsigned>(this->filter_length_ms_ * RATE / 1000), this->filter_partitions_);
   ESP_LOGCONFIG(TAG, "  Reference delay: %u ms", static_cast<unsigned>(this->reference_delay_ms_));
   ESP_LOGCONFIG(TAG, "  Diagnostics: %s", YESNO(this->diagnostics_));
   if (this->echo_state_ == nullptr) {
