@@ -528,6 +528,10 @@ size_t AECComponent::copy_reference_(int64_t end_time_us, int16_t *out, size_t &
   const int64_t end_pos = anchor.pos + div_floor_((end_time - anchor.time_us) * RATE, 1000000);
   const int64_t start_pos = end_pos - FRAME;
   const int64_t oldest = write_pos - static_cast<int64_t>(FIFO_SIZE);
+  // Всё принятое уже сыграно, и подтверждений нет дольше кадра-другого: спикер
+  // молчит (конец потока — его задача до таймаута пишет тишину, колбэков нет).
+  // Экстраполяция дальше позиций played — тишина, и не «голодание».
+  const bool speaker_idle = (anchor.pos >= write_pos) && ((end_time - anchor.time_us) > SPEAKER_IDLE_US);
 
   size_t missed = 0;
   for (int i = 0; i < FRAME; i++) {
@@ -536,9 +540,11 @@ size_t AECComponent::copy_reference_(int64_t end_time_us, int16_t *out, size_t &
       continue;  // до начала текущего потока (после stop() выхода) — не звучало
     }
     if (p >= write_pos) {
-      // Спикер ещё не принял (кольцо/DMA не заполнены — рывок микшера, underrun или
-      // конец потока): он выводит тишину, и референс — правильно — тишина.
-      starved++;
+      // Спикер ещё не принял (кольцо/DMA не заполнены — рывок микшера или underrun):
+      // он выводит тишину, и референс — правильно — тишина.
+      if (!speaker_idle) {
+        starved++;
+      }
       continue;
     }
     if (p < oldest) {
@@ -830,8 +836,11 @@ void AECComponent::correlation_step_() {
     }
     this->corr_ref_sq_ = ref_sq;
     this->corr_mic_sq_ = mic_sq;
-    // Без заметного эха в микрофоне корреляция бессмысленна
-    if ((std::sqrt(ref_sq / CORR_WINDOW) < 200.0) || (std::sqrt(mic_sq / CORR_WINDOW) < 50.0)) {
+    // Без заметного эха в микрофоне корреляция бессмысленна (пороги — CORR_*_RMS_MIN)
+    const float ref_rms = static_cast<float>(std::sqrt(ref_sq / CORR_WINDOW));
+    const float mic_rms = static_cast<float>(std::sqrt(mic_sq / CORR_WINDOW));
+    if ((ref_rms < CORR_REF_RMS_MIN) || (mic_rms < CORR_MIC_RMS_MIN)) {
+      ESP_LOGD(TAG, "echo delay: correlation skipped (ref rms %.0f, mic rms %.0f)", ref_rms, mic_rms);
       this->corr_active_ = false;
       return;
     }

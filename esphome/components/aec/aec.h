@@ -223,6 +223,14 @@ class AECComponent : public Component {
   // За один вызов loop(): 50 лагов × 2000 MAC (32-битные умножения, накопитель
   // int64) ≈ 2–4 мс на задаче loop; весь поиск — 18 шагов
   static constexpr int32_t CORR_LAGS_PER_STEP = 50;
+  // Корреляция запускается только если в окне есть и референс, и эхо в микрофоне
+  // (RMS после децимации). Порог микрофона низкий: на S3-Box эхо даёт RMS 20–40,
+  // а порог 50 оставлял в логе результат последнего окна, где говорил пользователь.
+  static constexpr float CORR_REF_RMS_MIN = 200.0f;
+  static constexpr float CORR_MIC_RMS_MIN = 15.0f;
+  // Спикер молчит (нет подтверждений кадров) дольше — конец потока или длинный
+  // underrun; «не принято спикером» после этого не считаем (starved).
+  static constexpr int64_t SPEAKER_IDLE_US = 100000;
   int16_t *corr_ref_{nullptr};
   int16_t *corr_mic_{nullptr};
   int32_t corr_lag_{CORR_MIN_LAG};  // текущий лаг; CORR_MIN_LAG-1 — окно ещё не скопировано
