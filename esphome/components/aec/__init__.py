@@ -23,11 +23,20 @@ yaml::
     aec:
       id: aec_hub
       reference_tap: aec_ref_tap
-      filter_length_ms: 256
+      filter_length_ms: 64
       reference_delay_ms: 0
+      far_end_rms_min: 200
+      correlation_ref_rms_min: 200
+      correlation_mic_rms_min: 15
 
     i2s_audio_microphone:
       aec: aec_hub
+
+``ERLE`` itself is not a setting: it is the measured echo suppression of the
+last interval, logged as ``AEC: ... ERLE=.. dB`` and available to lambdas as
+``id(aec_hub).get_erle_db()``. What the config exposes are the inputs that
+determine it (``filter_length_ms``, ``reference_delay_ms``) and the levels
+used by the statistics.
 """
 from pathlib import Path
 
@@ -50,6 +59,9 @@ CONF_FILTER_LENGTH_MS = "filter_length_ms"
 CONF_REFERENCE_DELAY_MS = "reference_delay_ms"
 CONF_DIAGNOSTICS = "diagnostics"
 CONF_DIAGNOSTIC_INTERVAL_MS = "diagnostic_interval_ms"
+CONF_FAR_END_RMS_MIN = "far_end_rms_min"
+CONF_CORRELATION_REF_RMS_MIN = "correlation_ref_rms_min"
+CONF_CORRELATION_MIC_RMS_MIN = "correlation_mic_rms_min"
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -68,6 +80,19 @@ CONFIG_SCHEMA = cv.All(
             # filter does not spend taps on pure delay. Must stay below the
             # real echo delay (see the "echo delay" diagnostics) - 0 is always safe.
             cv.Optional(CONF_REFERENCE_DELAY_MS, default=0): cv.int_range(0, 500),
+            # Reference level (RMS of the 16 kHz mono reference, 0..32767) from
+            # which a frame counts as "the speaker is sounding": those frames make
+            # up the ERLE / far_end figures in the log. Does not affect the
+            # cancellation itself - lower it only if the device plays very quietly
+            # and ERLE is not reported.
+            cv.Optional(CONF_FAR_END_RMS_MIN, default=200): cv.int_range(0, 32767),
+            # Gates of the echo-delay cross-correlation (diagnostics only). The last
+            # 0.5 s window is analysed only if the RMS of the reference AND of the
+            # raw microphone in it reach these levels. Echo picked up by the
+            # S3-Box microphones is RMS 20-40, so the mic gate must stay below
+            # that (50 used to discard every clean window).
+            cv.Optional(CONF_CORRELATION_REF_RMS_MIN, default=200): cv.int_range(0, 32767),
+            cv.Optional(CONF_CORRELATION_MIC_RMS_MIN, default=15): cv.int_range(0, 32767),
             cv.Optional(CONF_DIAGNOSTICS, default=True): cv.boolean,
             cv.Optional(CONF_DIAGNOSTIC_INTERVAL_MS, default=2000): cv.int_range(250, 60000),
         }
@@ -84,6 +109,9 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_reference_tap(tap))
     cg.add(var.set_filter_length_ms(config[CONF_FILTER_LENGTH_MS]))
     cg.add(var.set_reference_delay_ms(config[CONF_REFERENCE_DELAY_MS]))
+    cg.add(var.set_far_end_rms_min(config[CONF_FAR_END_RMS_MIN]))
+    cg.add(var.set_correlation_ref_rms_min(config[CONF_CORRELATION_REF_RMS_MIN]))
+    cg.add(var.set_correlation_mic_rms_min(config[CONF_CORRELATION_MIC_RMS_MIN]))
     cg.add(var.set_diagnostics(config[CONF_DIAGNOSTICS]))
     cg.add(var.set_diagnostic_interval_ms(config[CONF_DIAGNOSTIC_INTERVAL_MS]))
 

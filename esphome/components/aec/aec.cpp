@@ -20,9 +20,6 @@ namespace esphome::aec {
 
 static const char *const TAG = "aec";
 
-/// Порог «далёкий конец активен»: средний квадрат референса за кадр 256 сэмплов > 200^2 (~ -44 dBFS)
-static constexpr uint64_t FAR_END_FRAME_ENERGY = 200ULL * 200ULL * 256;
-
 /// Выделение в PSRAM с откатом во внутреннюю RAM (обнулено).
 static void *psram_calloc(size_t bytes) {
   void *p = heap_caps_calloc(bytes, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -301,6 +298,11 @@ void AECComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Filter length: %u ms (%u taps, %d partitions)", static_cast<unsigned>(this->filter_length_ms_),
                 static_cast<unsigned>(this->filter_length_ms_ * RATE / 1000), this->filter_partitions_);
   ESP_LOGCONFIG(TAG, "  Reference delay: %u ms", static_cast<unsigned>(this->reference_delay_ms_));
+  ESP_LOGCONFIG(TAG, "  Far-end level: RMS >= %u (frames below it are excluded from ERLE)",
+                static_cast<unsigned>(this->far_end_rms_min_));
+  ESP_LOGCONFIG(TAG, "  Echo delay correlation gates: ref RMS >= %u, mic RMS >= %u",
+                static_cast<unsigned>(this->correlation_ref_rms_min_),
+                static_cast<unsigned>(this->correlation_mic_rms_min_));
   ESP_LOGCONFIG(TAG, "  Diagnostics: %s", YESNO(this->diagnostics_));
   if (this->echo_state_ == nullptr) {
     ESP_LOGE(TAG, "  Echo canceller state: NOT ALLOCATED (microphone passes through)");
@@ -638,7 +640,7 @@ bool AECComponent::process_frame_(int16_t *frame, int64_t frame_end_time_us) {
     ref_energy += static_cast<uint64_t>(static_cast<int32_t>(ref[i]) * ref[i]);
     mic_energy += static_cast<uint64_t>(static_cast<int32_t>(frame[i]) * frame[i]);
   }
-  const bool far_end_active = ref_energy >= FAR_END_FRAME_ENERGY;
+  const bool far_end_active = ref_energy >= this->far_end_frame_energy_;
 
   // Референс ровно нулевой третий кадр подряд (и далее): MDF не нужен — за два
   // кадра (окно N = 512) фильтр «сливает» остатки предыдущего референса, а с
@@ -836,10 +838,12 @@ void AECComponent::correlation_step_() {
     }
     this->corr_ref_sq_ = ref_sq;
     this->corr_mic_sq_ = mic_sq;
-    // Без заметного эха в микрофоне корреляция бессмысленна (пороги — CORR_*_RMS_MIN)
+    // Без заметного эха в микрофоне корреляция бессмысленна (пороги из конфига:
+    // correlation_ref_rms_min / correlation_mic_rms_min)
     const float ref_rms = static_cast<float>(std::sqrt(ref_sq / CORR_WINDOW));
     const float mic_rms = static_cast<float>(std::sqrt(mic_sq / CORR_WINDOW));
-    if ((ref_rms < CORR_REF_RMS_MIN) || (mic_rms < CORR_MIC_RMS_MIN)) {
+    if ((ref_rms < static_cast<float>(this->correlation_ref_rms_min_)) ||
+        (mic_rms < static_cast<float>(this->correlation_mic_rms_min_))) {
       ESP_LOGD(TAG, "echo delay: correlation skipped (ref rms %.0f, mic rms %.0f)", ref_rms, mic_rms);
       this->corr_active_ = false;
       return;

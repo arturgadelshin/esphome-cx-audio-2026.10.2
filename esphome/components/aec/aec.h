@@ -48,6 +48,14 @@ class AECComponent : public Component {
   void set_reference_tap(speaker_tap::SpeakerTap *tap) { this->reference_tap_ = tap; }
   void set_filter_length_ms(uint32_t ms) { this->filter_length_ms_ = ms; }
   void set_reference_delay_ms(uint32_t ms) { this->reference_delay_ms_ = ms; }
+  /// RMS референса кадра, с которого кадр считается «спикер звучит» (статистика ERLE).
+  void set_far_end_rms_min(uint32_t rms) {
+    this->far_end_rms_min_ = rms;
+    // энергия кадра при таком RMS: rms² × FRAME (сумма квадратов 256 сэмплов)
+    this->far_end_frame_energy_ = static_cast<uint64_t>(rms) * rms * FRAME;
+  }
+  void set_correlation_ref_rms_min(uint32_t rms) { this->correlation_ref_rms_min_ = rms; }
+  void set_correlation_mic_rms_min(uint32_t rms) { this->correlation_mic_rms_min_ = rms; }
   void set_diagnostics(bool diagnostics) { this->diagnostics_ = diagnostics; }
   void set_diagnostic_interval_ms(uint32_t ms) { this->diagnostic_interval_ms_ = ms; }
 
@@ -121,6 +129,12 @@ class AECComponent : public Component {
 
   uint32_t filter_length_ms_{128};
   uint32_t reference_delay_ms_{0};
+  // Уровни (RMS int16, 0..32767) — из конфига; на подавление эха не влияют,
+  // только на то, какие кадры попадают в статистику и когда считается корреляция.
+  uint32_t far_end_rms_min_{200};          // «спикер звучит»: кадры для ERLE / far_end
+  uint64_t far_end_frame_energy_{200ULL * 200ULL * FRAME};
+  uint32_t correlation_ref_rms_min_{200};  // пороги запуска кросс-корреляции задержки
+  uint32_t correlation_mic_rms_min_{15};
   bool diagnostics_{true};
   uint32_t diagnostic_interval_ms_{2000};
 
@@ -224,10 +238,9 @@ class AECComponent : public Component {
   // int64) ≈ 2–4 мс на задаче loop; весь поиск — 18 шагов
   static constexpr int32_t CORR_LAGS_PER_STEP = 50;
   // Корреляция запускается только если в окне есть и референс, и эхо в микрофоне
-  // (RMS после децимации). Порог микрофона низкий: на S3-Box эхо даёт RMS 20–40,
-  // а порог 50 оставлял в логе результат последнего окна, где говорил пользователь.
-  static constexpr float CORR_REF_RMS_MIN = 200.0f;
-  static constexpr float CORR_MIC_RMS_MIN = 15.0f;
+  // (RMS после децимации) — пороги correlation_*_rms_min_ из конфига. Порог
+  // микрофона по умолчанию низкий: на S3-Box эхо даёт RMS 20–40, а порог 50
+  // оставлял в логе результат последнего окна, где говорил пользователь.
   // Спикер молчит (нет подтверждений кадров) дольше — конец потока или длинный
   // underrun; «не принято спикером» после этого не считаем (starved).
   static constexpr int64_t SPEAKER_IDLE_US = 100000;
