@@ -11,6 +11,8 @@
 #include "esp_crt_bundle.h"
 #endif
 
+#include <esp_timer.h>
+
 namespace esphome::audio {
 
 static const uint32_t READ_WRITE_TIMEOUT_MS = 20;
@@ -245,8 +247,17 @@ AudioReaderState AudioReader::file_read_() {
   return AudioReaderState::FINISHED;
 }
 
+void AudioReader::reset_diagnostics() {
+  this->diag_bytes_ = 0;
+  this->diag_recv_calls_ = 0;
+  this->diag_recv_us_ = 0;
+  this->diag_sink_us_ = 0;
+}
+
 AudioReaderState AudioReader::http_read_() {
+  const int64_t sink_started_us = esp_timer_get_time();
   this->output_transfer_buffer_->transfer_data_to_sink(pdMS_TO_TICKS(READ_WRITE_TIMEOUT_MS), false);
+  this->diag_sink_us_ += static_cast<uint32_t>(esp_timer_get_time() - sink_started_us);
 
   if (esp_http_client_is_complete_data_received(this->client_)) {
     if (this->output_transfer_buffer_->available() == 0) {
@@ -254,11 +265,15 @@ AudioReaderState AudioReader::http_read_() {
       return AudioReaderState::FINISHED;
     }
   } else if (this->output_transfer_buffer_->free() > 0) {
+    const int64_t recv_started_us = esp_timer_get_time();
     int received_len = esp_http_client_read(this->client_, (char *) this->output_transfer_buffer_->get_buffer_end(),
                                             this->output_transfer_buffer_->free());
+    this->diag_recv_us_ += static_cast<uint32_t>(esp_timer_get_time() - recv_started_us);
+    this->diag_recv_calls_++;
 
     if (received_len > 0) {
       this->output_transfer_buffer_->increase_buffer_length(received_len);
+      this->diag_bytes_ += static_cast<uint32_t>(received_len);
       this->last_data_read_ms_ = millis();
       return AudioReaderState::READING;
     } else if (received_len <= 0) {

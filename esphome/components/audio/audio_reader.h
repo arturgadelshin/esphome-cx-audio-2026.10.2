@@ -53,6 +53,19 @@ class AudioReader {
   /// @return AudioReaderState
   AudioReaderState read();
 
+  /// @brief Zeroes the throughput counters (bytes read, time spent in the http read, time waiting for the sink).
+  void reset_diagnostics();
+  /// @brief Bytes received from the http source since the last reset_diagnostics().
+  uint32_t get_diag_bytes() const { return this->diag_bytes_; }
+  /// @brief Number of esp_http_client_read() calls since the last reset_diagnostics().
+  uint32_t get_diag_recv_calls() const { return this->diag_recv_calls_; }
+  /// @brief Microseconds spent inside esp_http_client_read() (blocking on the socket) since the last reset.
+  uint32_t get_diag_recv_us() const { return this->diag_recv_us_; }
+  /// @brief Microseconds spent moving data into the sink ring buffer (blocking when it is full) since the last reset.
+  uint32_t get_diag_sink_us() const { return this->diag_sink_us_; }
+  /// @brief Bytes currently held in the transfer buffer (not yet moved into the sink ring buffer).
+  size_t get_buffered_bytes() const { return this->output_transfer_buffer_ ? this->output_transfer_buffer_->available() : 0; }
+
  protected:
   /// @brief Monitors the http client events to attempt determining the file type from the Content-Type header
   static esp_err_t http_event_handler(esp_http_client_event_t *evt);
@@ -66,6 +79,12 @@ class AudioReader {
 
   size_t buffer_size_;
   uint32_t last_data_read_ms_;
+
+  // Throughput diagnostics for the http source (only touched by the reader task).
+  uint32_t diag_bytes_{0};
+  uint32_t diag_recv_calls_{0};
+  uint32_t diag_recv_us_{0};
+  uint32_t diag_sink_us_{0};
 
   esp_http_client_handle_t client_{nullptr};
 

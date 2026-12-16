@@ -99,6 +99,8 @@ void event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, voi
     memcpy(&event.data.sta_connected, event_data, sizeof(wifi_event_sta_connected_t));
   } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
     memcpy(&event.data.sta_disconnected, event_data, sizeof(wifi_event_sta_disconnected_t));
+  } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_BEACON_TIMEOUT) {
+    // no data; forwarded so the loss of the AP's beacons is visible in the log before any disconnect
   } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
     memcpy(&event.data.ip_got_ip, event_data, sizeof(ip_event_got_ip_t));
 #if USE_NETWORK_IPV6
@@ -885,6 +887,16 @@ void WiFiComponent::wifi_process_event_(IDFWiFiEvent *data) {
     this->notify_disconnect_state_listeners_();
 #endif
 
+  } else if (data->event_base == WIFI_EVENT && data->event_id == WIFI_EVENT_STA_BEACON_TIMEOUT) {
+    // The driver stopped hearing the AP. While associated this means the radio missed the beacons for the
+    // whole timeout window - traffic to this station is being lost at the same time, which shows up as a
+    // stalled download long before any disconnect event would.
+    ESP_LOGW(TAG, "Beacon timeout%s", s_sta_connected ? " while connected - the AP was not heard, traffic is being lost" : "");
+    wifi_ap_record_t ap_record;
+    if (esp_wifi_sta_get_ap_info(&ap_record) == ESP_OK) {
+      ESP_LOGW(TAG, "Beacon timeout: rssi=%d dBm channel=%u", ap_record.rssi, static_cast<unsigned>(ap_record.primary));
+    }
+
   } else if (data->event_base == IP_EVENT && data->event_id == IP_EVENT_STA_GOT_IP) {
     const auto &it = data->data.ip_got_ip;
     ESP_LOGV(TAG, "static_ip=" IPSTR " gateway=" IPSTR, IP2STR(&it.ip_info.ip), IP2STR(&it.ip_info.gw));
@@ -910,6 +922,11 @@ void WiFiComponent::wifi_process_event_(IDFWiFiEvent *data) {
   } else if (data->event_base == WIFI_EVENT && data->event_id == WIFI_EVENT_SCAN_DONE) {
     const auto &it = data->data.sta_scan_done;
     ESP_LOGV(TAG, "Scan done: status=%" PRIu32 " number=%u scan_id=%u", it.status, it.number, it.scan_id);
+    if (s_sta_connected) {
+      // A scan takes the radio off the AP's channel: every frame sent to us in the meantime is lost. Nothing
+      // in ESPHome scans while connected, so this line points at the driver or a stray request.
+      ESP_LOGI(TAG, "Scan done while connected: status=%" PRIu32 " number=%u", it.status, it.number);
+    }
 
     uint16_t number = it.number;
     const bool filtered = this->is_scan_driver_filtered_();

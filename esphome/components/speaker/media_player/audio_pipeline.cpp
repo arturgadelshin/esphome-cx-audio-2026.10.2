@@ -11,9 +11,23 @@
 #include <freertos/task.h>
 #include <sdkconfig.h>
 
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+
 namespace esphome::speaker {
 
 static const uint32_t INITIAL_BUFFER_MS = 1000;  // Start playback after buffering this duration of the file
+
+/// RSSI of the associated AP (0 without a wifi component) - a link-quality marker for the throughput diagnostics.
+static int read_task_rssi_() {
+#ifdef USE_WIFI
+  if (wifi::global_wifi_component != nullptr) {
+    return wifi::global_wifi_component->wifi_rssi();
+  }
+#endif
+  return 0;
+}
 
 static const uint32_t READ_TASK_STACK_SIZE = 5 * 1024;
 // Opus decoding uses more stack than other codecs
@@ -437,16 +451,29 @@ void AudioPipeline::read_task(void *params) {
 
         audio::AudioReaderState reader_state = reader->read();
 
-        // Throughput diagnostics: how much of the source is buffered while it is being read
+        // Throughput diagnostics, once a second: how much of the source is buffered (ring buffer plus the reader's own
+        // transfer buffer) and how fast the http source delivers - bytes/s, the number of socket reads and the time
+        // blocked inside them. A stalled source shows up as low KB/s with the time in recv, a throttled reader
+        // (ring buffer full) as sink wait.
         const uint32_t now = millis();
         if (now - this_pipeline->read_diag_ms_ >= DIAGNOSTIC_INTERVAL_MS) {
+          const uint32_t elapsed_ms = now - this_pipeline->read_diag_ms_;
           this_pipeline->read_diag_ms_ = now;
           std::shared_ptr<ring_buffer::RingBuffer> ring_buffer = this_pipeline->raw_file_ring_buffer_.lock();
           if (ring_buffer != nullptr) {
-            ESP_LOGI(TAG, "%s reader (core %d): source ring %u KB buffered, %u KB free",
+            const uint32_t bytes = reader->get_diag_bytes();
+            const uint32_t kb_per_s =
+                static_cast<uint32_t>((static_cast<uint64_t>(bytes) * 1000U) / elapsed_ms / 1024U);
+            ESP_LOGI(TAG, "%s reader (core %d): source ring %u KB buffered, %u KB free, transfer buffer %u KB | "
+                          "http %u KB/s in %u reads, %u ms in recv, %u ms sink wait | rssi %d dBm",
                      this_pipeline->base_name_.c_str(), static_cast<int>(xPortGetCoreID()),
                      static_cast<unsigned>(ring_buffer->available() / 1024),
-                     static_cast<unsigned>(ring_buffer->free() / 1024));
+                     static_cast<unsigned>(ring_buffer->free() / 1024),
+                     static_cast<unsigned>(reader->get_buffered_bytes() / 1024), static_cast<unsigned>(kb_per_s),
+                     static_cast<unsigned>(reader->get_diag_recv_calls()),
+                     static_cast<unsigned>(reader->get_diag_recv_us() / 1000),
+                     static_cast<unsigned>(reader->get_diag_sink_us() / 1000), read_task_rssi_());
+            reader->reset_diagnostics();
           }
         }
 
