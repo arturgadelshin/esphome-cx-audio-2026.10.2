@@ -120,7 +120,30 @@ class AudioDecoder {
   /// @param pause_state If true, audio data is not sent to the sink.
   void set_pause_output_state(bool pause_state) { this->pause_output_ = pause_state; }
 
+  /// @brief Wall-clock time spent in decode() blocked on the sink having no space (downstream backpressure), in
+  /// microseconds, since the last reset_diagnostics(). In steady state the decoder runs ahead and this dominates.
+  uint32_t get_sink_wait_us() const { return this->sink_wait_us_; }
+
+  /// @brief Wall-clock time spent in decode() waiting for the source to deliver data, in microseconds.
+  uint32_t get_input_wait_us() const { return this->input_wait_us_; }
+
+  /// @brief Wall-clock time spent in decode() paused by the caller (waiting before playback starts), in microseconds.
+  uint32_t get_pause_wait_us() const { return this->pause_wait_us_; }
+
+  /// @brief Wall-clock time spent in decode() doing everything else (decoding, resampling, copying) - includes
+  /// preemption by higher priority tasks, so a value far above the decoder's real CPU need means it is starved.
+  uint32_t get_busy_us() const { return this->busy_us_; }
+
+  /// @brief Resets the diagnostics counters.
+  void reset_diagnostics() {
+    this->sink_wait_us_ = 0;
+    this->input_wait_us_ = 0;
+    this->pause_wait_us_ = 0;
+    this->busy_us_ = 0;
+  }
+
  protected:
+  AudioDecoderState decode_(bool stop_gracefully);
 #ifdef USE_AUDIO_FLAC_SUPPORT
   FileDecoderState decode_flac_();
   std::unique_ptr<micro_flac::FLACDecoder> flac_decoder_;
@@ -150,6 +173,12 @@ class AudioDecoder {
   uint32_t potentially_failed_count_{0};
   uint32_t accumulated_frames_written_{0};
   uint32_t playback_ms_{0};
+
+  // Diagnostics counters (wall-clock microseconds), see the getters
+  uint32_t sink_wait_us_{0};
+  uint32_t input_wait_us_{0};
+  uint32_t pause_wait_us_{0};
+  uint32_t busy_us_{0};
 
   bool end_of_file_{false};
 

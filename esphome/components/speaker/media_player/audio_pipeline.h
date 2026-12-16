@@ -131,6 +131,10 @@ class AudioPipeline final {
 
   std::weak_ptr<ring_buffer::RingBuffer> raw_file_ring_buffer_;
 
+  // Timestamps of the last throughput diagnostics line from each task (see DIAGNOSTIC_INTERVAL_MS)
+  uint32_t read_diag_ms_{0};
+  uint32_t decode_diag_ms_{0};
+
   // Handles basic control/state of the three tasks
   EventGroupHandle_t event_group_{nullptr};
 

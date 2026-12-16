@@ -5,6 +5,8 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
+#include <esp_timer.h>
+
 namespace esphome::audio {
 
 static const char *const TAG = "audio.decoder";
@@ -119,6 +121,19 @@ esp_err_t AudioDecoder::start(AudioFileType audio_file_type) {
 }
 
 AudioDecoderState AudioDecoder::decode(bool stop_gracefully) {
+  // Diagnostics wrapper: the total wall-clock time of the call minus the waits measured inside decode_() is the
+  // "busy" time - decoding work plus any preemption by higher priority tasks while the decoder was running.
+  const int64_t call_start_us = esp_timer_get_time();
+  const uint32_t waits_before_us = this->sink_wait_us_ + this->input_wait_us_ + this->pause_wait_us_;
+
+  AudioDecoderState state = this->decode_(stop_gracefully);
+
+  const uint32_t waits_after_us = this->sink_wait_us_ + this->input_wait_us_ + this->pause_wait_us_;
+  this->busy_us_ += static_cast<uint32_t>(esp_timer_get_time() - call_start_us) - (waits_after_us - waits_before_us);
+  return state;
+}
+
+AudioDecoderState AudioDecoder::decode_(bool stop_gracefully) {
   if (this->input_buffer_ == nullptr) {
     return AudioDecoderState::FAILED;
   }
@@ -152,8 +167,10 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully) {
     // Transfer decoded out
     if (!this->pause_output_) {
       // Never shift the data in the output transfer buffer to avoid unnecessary, slow data moves
+      const int64_t sink_start_us = esp_timer_get_time();
       size_t bytes_written =
           this->output_transfer_buffer_->transfer_data_to_sink(pdMS_TO_TICKS(READ_WRITE_TIMEOUT_MS), false);
+      this->sink_wait_us_ += static_cast<uint32_t>(esp_timer_get_time() - sink_start_us);
 
       if (this->audio_stream_info_.has_value()) {
         this->accumulated_frames_written_ += this->audio_stream_info_.value().bytes_to_frames(bytes_written);
@@ -168,7 +185,9 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully) {
       }
     } else {
       // If paused, block to avoid wasting CPU resources
+      const int64_t pause_start_us = esp_timer_get_time();
       delay(READ_WRITE_TIMEOUT_MS);
+      this->pause_wait_us_ += static_cast<uint32_t>(esp_timer_get_time() - pause_start_us);
     }
 
     if (this->output_transfer_buffer_->available() > 0) {
@@ -188,7 +207,9 @@ AudioDecoderState AudioDecoder::decode(bool stop_gracefully) {
 
     // Expose the next chunk of file data. Every decoder buffers internally and consumes only what it
     // processed, so the source does not need to accumulate or stitch chunks across fill() calls.
+    const int64_t input_start_us = esp_timer_get_time();
     this->input_buffer_->fill(pdMS_TO_TICKS(READ_WRITE_TIMEOUT_MS), false);
+    this->input_wait_us_ += static_cast<uint32_t>(esp_timer_get_time() - input_start_us);
 
     const size_t available_before_decode = this->input_buffer_->available();
 

@@ -47,8 +47,14 @@ namespace esphome::speaker {
 
 static const uint32_t MEDIA_CONTROLS_QUEUE_LENGTH = 20;
 
-static const UBaseType_t MEDIA_PIPELINE_TASK_PRIORITY = 1;
-static const UBaseType_t ANNOUNCEMENT_PIPELINE_TASK_PRIORITY = 1;
+// Priority of the reader and decoder tasks. The loop task runs at priority 1 and never blocks (every cycle ends
+// with a zero-tick delay), so at priority 1 the pipeline would only ever get half of its core by time slicing -
+// not enough to decode faster than real time once the wake word inference (priority 3) takes its share, which
+// showed as the speaker's ring buffer running dry during playback. Priority 2 keeps the pipeline ahead of the loop
+// task (API, scripts) and behind the wake word; the decoder only needs the CPU in short bursts because it blocks
+// as soon as the sink is full, so the loop task is merely delayed, not starved.
+static const UBaseType_t MEDIA_PIPELINE_TASK_PRIORITY = 2;
+static const UBaseType_t ANNOUNCEMENT_PIPELINE_TASK_PRIORITY = 2;
 
 static const char *const TAG = "speaker_media_player";
 

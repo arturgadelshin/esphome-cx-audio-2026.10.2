@@ -7,6 +7,9 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include <freertos/task.h>
+#include <sdkconfig.h>
+
 namespace esphome::speaker {
 
 static const uint32_t INITIAL_BUFFER_MS = 1000;  // Start playback after buffering this duration of the file
@@ -20,6 +23,22 @@ static const uint32_t DECODE_TASK_STACK_SIZE = 3 * 1024;
 #endif
 
 static const uint32_t INFO_ERROR_QUEUE_COUNT = 5;
+
+// Interval of the throughput diagnostics logged from the reader and decoder tasks
+static const uint32_t DIAGNOSTIC_INTERVAL_MS = 1000;
+
+// Core for the reader and decoder tasks. The ESPHome loop task never blocks (it ends every cycle with a zero-tick
+// delay), so at the pipeline's priority it shares its core 50/50 by time slices with any task of the same priority;
+// and an unpinned task is placed by the SMP scheduler on whichever core runs the lowest priority task at that
+// moment, which is core 0 whenever the microphone task (pinned there, ~40 % CPU) is blocked - where it is then
+// preempted for most of every 16 ms frame. Both leave the decoder with well under half a core, which is not enough
+// to decode faster than real time, and playback stutters. Keeping the pipeline on core 1, together with the rest of
+// the audio path (mixer, speaker, loop task), gives it a predictable share; the priority is set by the media player.
+#if !CONFIG_FREERTOS_UNICORE
+static const BaseType_t PIPELINE_TASK_CORE = 1;
+#else
+static const BaseType_t PIPELINE_TASK_CORE = tskNO_AFFINITY;
+#endif
 
 static const char *const TAG = "speaker_media_player.pipeline";
 
@@ -64,6 +83,7 @@ void AudioPipeline::start_url(const std::string &uri) {
   }
   this->current_uri_ = uri;
   this->pending_url_ = true;
+  ESP_LOGI(TAG, "%s pipeline: playing %s", this->base_name_.c_str(), uri.c_str());
 }
 
 void AudioPipeline::start_file(const audio::AudioFile *audio_file) {
@@ -273,14 +293,14 @@ esp_err_t AudioPipeline::start_tasks_() {
     // Reader task uses the AudioReader class which uses esp_http_client. This crashes on IDF 5.4 if the task stack is
     // in PSRAM. As a workaround, always allocate the read task in internal memory.
     if (!this->read_task_.create(read_task, (this->base_name_ + "_read").c_str(), READ_TASK_STACK_SIZE, (void *) this,
-                                 this->priority_, false)) {
+                                 this->priority_, false, PIPELINE_TASK_CORE)) {
       return ESP_ERR_NO_MEM;
     }
   }
 
   if (!this->decode_task_.is_created()) {
     if (!this->decode_task_.create(decode_task, (this->base_name_ + "_decode").c_str(), DECODE_TASK_STACK_SIZE,
-                                   (void *) this, this->priority_, this->task_stack_in_psram_)) {
+                                   (void *) this, this->priority_, this->task_stack_in_psram_, PIPELINE_TASK_CORE)) {
       return ESP_ERR_NO_MEM;
     }
   }
@@ -351,6 +371,8 @@ void AudioPipeline::read_task(void *params) {
         xEventGroupSetBits(this_pipeline->event_group_, EventGroupBits::READER_MESSAGE_LOADED_MEDIA_TYPE);
       }
 
+      this_pipeline->read_diag_ms_ = millis();
+
       while (true) {
         event_bits = xEventGroupGetBits(this_pipeline->event_group_);
 
@@ -359,6 +381,19 @@ void AudioPipeline::read_task(void *params) {
         }
 
         audio::AudioReaderState reader_state = reader->read();
+
+        // Throughput diagnostics: how much of the source is buffered while it is being read
+        const uint32_t now = millis();
+        if (now - this_pipeline->read_diag_ms_ >= DIAGNOSTIC_INTERVAL_MS) {
+          this_pipeline->read_diag_ms_ = now;
+          std::shared_ptr<ring_buffer::RingBuffer> ring_buffer = this_pipeline->raw_file_ring_buffer_.lock();
+          if (ring_buffer != nullptr) {
+            ESP_LOGI(TAG, "%s reader (core %d): source ring %u KB buffered, %u KB free",
+                     this_pipeline->base_name_.c_str(), static_cast<int>(xPortGetCoreID()),
+                     static_cast<unsigned>(ring_buffer->available() / 1024),
+                     static_cast<unsigned>(ring_buffer->free() / 1024));
+          }
+        }
 
         if (reader_state == audio::AudioReaderState::FINISHED) {
           break;
@@ -421,6 +456,7 @@ void AudioPipeline::decode_task(void *params) {
       bool started_playback = false;
 
       size_t initial_bytes_to_buffer = 0;
+      uint32_t diag_playback_ms = 0;  // decoder->get_playback_ms() at the last diagnostics line
 
       while (true) {
         event_bits = xEventGroupGetBits(this_pipeline->event_group_);
@@ -446,6 +482,34 @@ void AudioPipeline::decode_task(void *params) {
         if ((decoder_state == audio::AudioDecoderState::DECODING) ||
             (decoder_state == audio::AudioDecoderState::FINISHED)) {
           this_pipeline->playback_ms_ = decoder->get_playback_ms();
+        }
+
+        // Throughput diagnostics, once per second while playing: the decoder must run ahead of real time (it is
+        // normally blocked on a full sink, ``sink wait``). A high ``source wait`` means the reader does not deliver
+        // (slow network or the reader task is starved); a high ``busy`` time means the decoder itself is slow or
+        // preempted by higher priority tasks; ``decoded`` below the elapsed time with the sink waiting means the
+        // downstream (mixer/speaker) is the bottleneck.
+        if (started_playback) {
+          const uint32_t now = millis();
+          if (now - this_pipeline->decode_diag_ms_ >= DIAGNOSTIC_INTERVAL_MS) {
+            const uint32_t elapsed_ms = now - this_pipeline->decode_diag_ms_;
+            this_pipeline->decode_diag_ms_ = now;
+            const uint32_t decoded_ms = decoder->get_playback_ms() - diag_playback_ms;
+            diag_playback_ms = decoder->get_playback_ms();
+            std::shared_ptr<ring_buffer::RingBuffer> ring_buffer = this_pipeline->raw_file_ring_buffer_.lock();
+            const size_t buffered_kb =
+                (ring_buffer != nullptr) ? ring_buffer->available() / 1024 : 0;
+            const size_t free_kb = (ring_buffer != nullptr) ? ring_buffer->free() / 1024 : 0;
+            ESP_LOGI(TAG, "%s decoder (core %d): %u ms decoded per %u ms | sink wait %u ms, source wait %u ms, busy %u ms"
+                            " | source ring %u KB buffered, %u KB free",
+                     this_pipeline->base_name_.c_str(), static_cast<int>(xPortGetCoreID()),
+                     static_cast<unsigned>(decoded_ms), static_cast<unsigned>(elapsed_ms),
+                     static_cast<unsigned>(decoder->get_sink_wait_us() / 1000),
+                     static_cast<unsigned>(decoder->get_input_wait_us() / 1000),
+                     static_cast<unsigned>(decoder->get_busy_us() / 1000), static_cast<unsigned>(buffered_kb),
+                     static_cast<unsigned>(free_kb));
+            decoder->reset_diagnostics();
+          }
         }
 
         if (decoder_state == audio::AudioDecoderState::FINISHED) {
@@ -514,6 +578,8 @@ void AudioPipeline::decode_task(void *params) {
           std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this_pipeline->raw_file_ring_buffer_.lock();
           if (temp_ring_buffer != nullptr && temp_ring_buffer->available() >= initial_bytes_to_buffer) {
             started_playback = true;
+            this_pipeline->decode_diag_ms_ = millis();
+            diag_playback_ms = decoder->get_playback_ms();
           }
         }
       }
