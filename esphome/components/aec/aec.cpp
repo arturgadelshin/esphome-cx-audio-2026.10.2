@@ -876,7 +876,9 @@ void AECComponent::correlation_step_() {
     // Готово: нормируем на энергии обоих окон (Пирсон без учёта перекрытия)
     const double denom = std::sqrt(this->corr_ref_sq_ * this->corr_mic_sq_);
     const double quality = (denom > 0.0) ? this->corr_best_ / denom : 0.0;
-    this->delay_corr_ms_.store(static_cast<int32_t>(this->corr_best_lag_ * 1000 / (RATE / CORR_DECIM)));
+    // Знаковое деление: CORR_DECIM — size_t, и без каста отрицательный лаг уходил в беззнаковую арифметику
+    // (лаг -11 печатался как 1073739 мс — тринадцатый прогон, 2026-12-16)
+    this->delay_corr_ms_.store(this->corr_best_lag_ * 1000 / static_cast<int32_t>(RATE / CORR_DECIM));
     this->corr_quality_x100_.store(static_cast<int32_t>(lround(quality * 100.0)));
     this->corr_active_ = false;
   }
