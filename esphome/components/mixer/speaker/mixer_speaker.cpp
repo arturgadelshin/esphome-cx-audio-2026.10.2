@@ -10,6 +10,10 @@
 #include <mixer.h>        // esp-audio-libs
 #include <pcm_convert.h>  // esp-audio-libs
 
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
 #include <algorithm>
 #include <cstring>
 
@@ -25,6 +29,68 @@ static const uint32_t MIXER_AUTO_STOP_DEBOUNCE_MS = 200;
 static const size_t TASK_STACK_SIZE = 4096;
 
 static const char *const TAG = "speaker_mixer";
+
+// Throughput self-timing of the mixer task, reported once per second: where its wall time went. ``out`` is the
+// time blocked in transfer_data_to_sink (the output speaker's ring is full: the speaker does not drain fast
+// enough), ``src`` reading/ducking the source rings, ``mix`` copying/mixing into the output buffer, ``nodata``
+// the delay when no source had data, ``other`` everything else - ready but not run (starved by higher priority
+// tasks) or preempted inside the measured sections. ``cpu`` is the task's own run time (needs
+// CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS): small ``cpu`` with large ``other`` means starvation, large ``out``
+// means the speaker side is the bottleneck, large ``nodata`` means the sources look empty to the mixer.
+namespace {
+struct MixerDiag {
+  int64_t started_us = 0;
+  int64_t transfer_us = 0;
+  int64_t source_us = 0;
+  int64_t mix_us = 0;
+  int64_t nodata_us = 0;
+  uint32_t frames = 0;
+  uint32_t iterations = 0;
+  uint32_t cpu_start = 0;
+};
+
+#if (configGENERATE_RUN_TIME_STATS == 1)
+uint32_t task_run_time_us() {
+  TaskStatus_t status;
+  vTaskGetInfo(nullptr, &status, pdFALSE, eInvalid);  // current task; IDF does not expose ulTaskGetRunTimeCounter
+  return status.ulRunTimeCounter;
+}
+#endif
+
+void mixer_diag_report(MixerDiag &d, uint32_t sample_rate) {
+  const int64_t now_us = esp_timer_get_time();
+  const int64_t elapsed_us = now_us - d.started_us;
+  if (elapsed_us < 1000000) {
+    return;
+  }
+  const uint32_t elapsed_ms = static_cast<uint32_t>(elapsed_us / 1000);
+  uint32_t cpu_ms = 0;
+#if (configGENERATE_RUN_TIME_STATS == 1)
+  cpu_ms = static_cast<uint32_t>((task_run_time_us() - d.cpu_start) / 1000);
+#endif
+  const uint32_t transfer_ms = static_cast<uint32_t>(d.transfer_us / 1000);
+  const uint32_t source_ms = static_cast<uint32_t>(d.source_us / 1000);
+  const uint32_t mix_ms = static_cast<uint32_t>(d.mix_us / 1000);
+  const uint32_t nodata_ms = static_cast<uint32_t>(d.nodata_us / 1000);
+  int32_t other_ms =
+      static_cast<int32_t>(elapsed_ms) - static_cast<int32_t>(transfer_ms + source_ms + mix_ms + nodata_ms);
+  if (other_ms < 0) {
+    other_ms = 0;
+  }
+  const uint32_t mixed_ms = static_cast<uint32_t>((static_cast<uint64_t>(d.frames) * 1000) / sample_rate);
+  ESP_LOGI(TAG, "mixer (core %d): %u ms mixed per %u ms | out wait %u ms, source %u ms, mix %u ms, no data %u ms, "
+                 "other %d ms | cpu %u ms | %u iterations",
+           static_cast<int>(xPortGetCoreID()), static_cast<unsigned>(mixed_ms), static_cast<unsigned>(elapsed_ms),
+           static_cast<unsigned>(transfer_ms), static_cast<unsigned>(source_ms), static_cast<unsigned>(mix_ms),
+           static_cast<unsigned>(nodata_ms), static_cast<int>(other_ms), static_cast<unsigned>(cpu_ms),
+           static_cast<unsigned>(d.iterations));
+  d = MixerDiag{};
+  d.started_us = now_us;
+#if (configGENERATE_RUN_TIME_STATS == 1)
+  d.cpu_start = task_run_time_us();
+#endif
+}
+}  // namespace
 
 // Event bits for SourceSpeaker command processing
 enum SourceSpeakerEventBits : uint32_t {
@@ -478,6 +544,12 @@ void MixerSpeaker::audio_mixer_task(void *params) {
     speakers_with_data.init(this_mixer->source_speakers_.size());
     audio_sources_with_data.init(this_mixer->source_speakers_.size());
 
+    MixerDiag diag;
+    diag.started_us = esp_timer_get_time();
+#if (configGENERATE_RUN_TIME_STATS == 1)
+    diag.cpu_start = task_run_time_us();
+#endif
+
     while (true) {
       uint32_t event_group_bits = xEventGroupGetBits(this_mixer->event_group_);
       if (event_group_bits & MIXER_TASK_COMMAND_STOP) {
@@ -485,7 +557,10 @@ void MixerSpeaker::audio_mixer_task(void *params) {
       }
 
       // Never shift the data in the output transfer buffer to avoid unnecessary, slow data moves
+      const int64_t diag_t0 = esp_timer_get_time();
       output_transfer_buffer->transfer_data_to_sink(pdMS_TO_TICKS(TASK_DELAY_MS), false);
+      const int64_t diag_t1 = esp_timer_get_time();
+      diag.transfer_us += diag_t1 - diag_t0;
 
       const uint32_t output_frames_free =
           this_mixer->audio_stream_info_.value().bytes_to_frames(output_transfer_buffer->free());
@@ -511,9 +586,16 @@ void MixerSpeaker::audio_mixer_task(void *params) {
         }
       }
 
+      const int64_t diag_t2 = esp_timer_get_time();
+      diag.source_us += diag_t2 - diag_t1;
+      diag.iterations++;
+
       if (audio_sources_with_data.empty()) {
         // No audio available for transferring, block task temporarily
+        const int64_t diag_td = esp_timer_get_time();
         delay(TASK_DELAY_MS);
+        diag.nodata_us += esp_timer_get_time() - diag_td;
+        mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate());
         continue;
       }
 
@@ -554,6 +636,7 @@ void MixerSpeaker::audio_mixer_task(void *params) {
           // Update output transfer buffer length and pipeline frame count
           output_transfer_buffer->increase_buffer_length(output_info.frames_to_bytes(frames_to_mix));
           this_mixer->frames_in_pipeline_.fetch_add(frames_to_mix, std::memory_order_release);
+          diag.frames += frames_to_mix;
         } else {
           // Speaker's stream info doesn't match the output speaker's, so it's a new source speaker
           if (!this_mixer->output_speaker_->is_stopped()) {
@@ -618,7 +701,11 @@ void MixerSpeaker::audio_mixer_task(void *params) {
         // Update output transfer buffer length and pipeline frame count (once, not per source)
         output_transfer_buffer->increase_buffer_length(output_info.frames_to_bytes(frames_to_mix));
         this_mixer->frames_in_pipeline_.fetch_add(frames_to_mix, std::memory_order_release);
+        diag.frames += frames_to_mix;
       }
+
+      diag.mix_us += esp_timer_get_time() - diag_t2;
+      mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate());
     }
 
     xEventGroupSetBits(this_mixer->event_group_, MIXER_TASK_STATE_STOPPING);

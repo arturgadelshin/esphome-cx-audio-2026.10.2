@@ -13,6 +13,9 @@
 
 #include "esp_timer.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
 // esp-audio-libs
 #include <pcm_convert.h>
 
@@ -186,6 +189,23 @@ void I2SAudioSpeaker::run_speaker_task() {
     uint32_t gap_frames = 0;      // silence frames inserted after the first real audio
     uint32_t gap_buffers = 0;     // of them, DMA buffers that were entirely silence
     bool stream_data_seen = false;
+    // Task self-timing, reported once per second: ``write`` is the time blocked in i2s_channel_write (DMA-paced:
+    // ~1000 ms/s while the data keeps up), ``ring wait`` the time spent waiting for the ring buffer to hand over
+    // data (the upstream mixer is late), ``other`` everything else - filling, logging, preemption; ``cpu`` is the
+    // task's own run time (needs CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS).
+    int64_t diag_started_us = esp_timer_get_time();
+    int64_t diag_write_us = 0;
+    int64_t diag_fill_wait_us = 0;
+    [[maybe_unused]] uint32_t diag_cpu_start = 0;
+    uint32_t diag_buffers = 0;
+    uint32_t diag_padded_buffers = 0;
+#if (configGENERATE_RUN_TIME_STATS == 1)
+    const auto task_run_time_us = []() -> uint32_t {
+      TaskStatus_t status;
+      vTaskGetInfo(nullptr, &status, pdFALSE, eInvalid);  // current task; IDF does not expose ulTaskGetRunTimeCounter
+      return status.ulRunTimeCounter;
+    };
+#endif
 
     xEventGroupSetBits(this->event_group_, SpeakerEventGroupBits::TASK_RUNNING);
 
@@ -287,7 +307,9 @@ void I2SAudioSpeaker::run_speaker_task() {
 
       if (!this->pause_state_) {
         while (bytes_written_total < dma_buffer_bytes) {
+          const int64_t diag_tf = esp_timer_get_time();
           size_t bytes_read = audio_source->fill(pdMS_TO_TICKS(DMA_BUFFER_DURATION_MS) / 2, false);
+          diag_fill_wait_us += esp_timer_get_time() - diag_tf;
           if (bytes_read > 0) {
             // Apply volume at the input bit depth, before any narrowing, so the full precision is scaled.
             uint8_t *new_data = audio_source->mutable_data() + audio_source->available() - bytes_read;
@@ -320,7 +342,9 @@ void I2SAudioSpeaker::run_speaker_task() {
           this->swap_esp32_mono_samples_(chunk, output_bytes);
 
           size_t bw = 0;
+          const int64_t diag_tw = esp_timer_get_time();
           i2s_channel_write(this->tx_handle_, chunk, output_bytes, &bw, WRITE_TIMEOUT_TICKS);
+          diag_write_us += esp_timer_get_time() - diag_tw;
           if (bw != output_bytes) {
             // A short write breaks DMA descriptor alignment for every subsequent event. Drop the chunk rather
             // than retry it: it was already narrowed in place.
@@ -377,7 +401,9 @@ void I2SAudioSpeaker::run_speaker_task() {
       const size_t silence_bytes = dma_buffer_bytes - bytes_written_total;
       if (silence_bytes > 0) {
         size_t bw = 0;
+        const int64_t diag_tws = esp_timer_get_time();
         i2s_channel_write(this->tx_handle_, silence_buffer, silence_bytes, &bw, WRITE_TIMEOUT_TICKS);
+        diag_write_us += esp_timer_get_time() - diag_tws;
         if (bw != silence_bytes) {
           // Same descriptor-alignment hazard as a partial real-audio write.
           ESP_LOGE(TAG, "Partial DMA write (%u of %u bytes), resyncing DMA lockstep", (unsigned) bw,
@@ -399,6 +425,37 @@ void I2SAudioSpeaker::run_speaker_task() {
       }
       if (real_frames_total > 0) {
         pending_real_buffers++;
+      }
+
+      diag_buffers++;
+      if (real_frames_total < frames_per_dma_buffer) {
+        diag_padded_buffers++;
+      }
+      const int64_t diag_now = esp_timer_get_time();
+      if (diag_now - diag_started_us >= 1000000) {
+        const uint32_t elapsed_ms = static_cast<uint32_t>((diag_now - diag_started_us) / 1000);
+        uint32_t cpu_ms = 0;
+#if (configGENERATE_RUN_TIME_STATS == 1)
+        cpu_ms = static_cast<uint32_t>((task_run_time_us() - diag_cpu_start) / 1000);
+        diag_cpu_start = task_run_time_us();
+#endif
+        const uint32_t write_ms = static_cast<uint32_t>(diag_write_us / 1000);
+        const uint32_t fill_wait_ms = static_cast<uint32_t>(diag_fill_wait_us / 1000);
+        int32_t other_ms = static_cast<int32_t>(elapsed_ms) - static_cast<int32_t>(write_ms + fill_wait_ms);
+        if (other_ms < 0) {
+          other_ms = 0;
+        }
+        ESP_LOGI(TAG, "speaker (core %d): %u ms elapsed | write %u ms, ring wait %u ms, other %d ms | cpu %u ms | "
+                      "%u buffers (%u padded)",
+                 static_cast<int>(xPortGetCoreID()), static_cast<unsigned>(elapsed_ms),
+                 static_cast<unsigned>(write_ms), static_cast<unsigned>(fill_wait_ms), static_cast<int>(other_ms),
+                 static_cast<unsigned>(cpu_ms), static_cast<unsigned>(diag_buffers),
+                 static_cast<unsigned>(diag_padded_buffers));
+        diag_started_us = diag_now;
+        diag_write_us = 0;
+        diag_fill_wait_us = 0;
+        diag_buffers = 0;
+        diag_padded_buffers = 0;
       }
     }
   }

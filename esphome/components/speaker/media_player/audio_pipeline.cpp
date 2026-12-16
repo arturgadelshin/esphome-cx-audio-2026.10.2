@@ -7,6 +7,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include <esp_timer.h>
 #include <freertos/task.h>
 #include <sdkconfig.h>
 
@@ -41,6 +42,60 @@ static const BaseType_t PIPELINE_TASK_CORE = tskNO_AFFINITY;
 #endif
 
 static const char *const TAG = "speaker_media_player.pipeline";
+
+// Per-task CPU time once per second while the pipeline plays (needs CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS from
+// 1.yaml; the trace facility is always on in IDF): the growth of every task's run-time counter in ms per second,
+// i.e. its share of ONE core, with its stack high-water mark. Together with the mixer's and speaker's self-timing
+// this separates a task that is blocked (little CPU, little accounted wall time) from one that is ready but never
+// scheduled (starved by higher priorities); the IDLE0/IDLE1 lines are the headroom of each core.
+#if (configGENERATE_RUN_TIME_STATS == 1) && (configUSE_TRACE_FACILITY == 1)
+#define PIPELINE_TASK_CPU_STATS 1
+#endif
+
+#ifdef PIPELINE_TASK_CPU_STATS
+namespace {
+struct TaskCpuSample {
+  TaskStatus_t statuses[48];
+  UBaseType_t count = 0;
+  int64_t taken_us = 0;
+};
+TaskCpuSample s_task_cpu_samples[2];
+uint8_t s_task_cpu_index = 0;  // the sample taken last time; the other one is filled now
+
+void log_task_cpu() {
+  TaskCpuSample &last = s_task_cpu_samples[s_task_cpu_index];
+  TaskCpuSample &now = s_task_cpu_samples[1 - s_task_cpu_index];
+  now.count = uxTaskGetSystemState(now.statuses, 48, nullptr);
+  now.taken_us = esp_timer_get_time();
+  const uint32_t elapsed_us = static_cast<uint32_t>(now.taken_us - last.taken_us);
+  if ((last.count > 0) && (elapsed_us >= 500000)) {
+    for (UBaseType_t i = 0; i < now.count; i++) {
+      const TaskStatus_t &n = now.statuses[i];
+      bool found = false;
+      uint32_t delta_us = 0;
+      for (UBaseType_t j = 0; j < last.count; j++) {
+        if (last.statuses[j].xHandle == n.xHandle) {
+          delta_us = n.ulRunTimeCounter - last.statuses[j].ulRunTimeCounter;
+          found = true;
+          break;
+        }
+      }
+      const uint32_t ms = delta_us / 1000;
+      if (!found || (ms < 20)) {  // tasks created meanwhile have no baseline; below 2 % is noise here
+        continue;
+      }
+      // The classic dual-core FreeRTOS (CONFIG_FREERTOS_SMP off) exposes neither the current core nor an
+      // affinity in TaskStatus_t; the mixer and speaker tasks print their own core, and the IDLE0/IDLE1 lines
+      // show the headroom of each core.
+      ESP_LOGI(TAG, "cpu: %-16s prio %2u  %4u ms/s  stack min %u w", n.pcTaskName,
+               static_cast<unsigned>(n.uxCurrentPriority), static_cast<unsigned>(ms),
+               static_cast<unsigned>(n.usStackHighWaterMark));
+    }
+  }
+  s_task_cpu_index = 1 - s_task_cpu_index;
+}
+}  // namespace
+#endif  // PIPELINE_TASK_CPU_STATS
 
 enum EventGroupBits : uint32_t {
   // MESSAGE_* bits are only set by their respective tasks
@@ -509,6 +564,9 @@ void AudioPipeline::decode_task(void *params) {
                      static_cast<unsigned>(decoder->get_busy_us() / 1000), static_cast<unsigned>(buffered_kb),
                      static_cast<unsigned>(free_kb));
             decoder->reset_diagnostics();
+#ifdef PIPELINE_TASK_CPU_STATS
+            log_task_cpu();
+#endif
           }
         }
 
