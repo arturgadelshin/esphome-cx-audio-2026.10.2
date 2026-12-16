@@ -42,6 +42,9 @@ static constexpr size_t I2S_EVENT_QUEUE_COUNT = DMA_BUFFERS_COUNT * 2;
 // without masking real failures.
 static constexpr TickType_t WRITE_TIMEOUT_TICKS = pdMS_TO_TICKS(DMA_BUFFER_DURATION_MS * (DMA_BUFFERS_COUNT + 1));
 
+// Minimum spacing between two "ran dry" warnings while the source stays behind
+static constexpr uint32_t DRY_REPORT_INTERVAL_MS = 1000;
+
 // Requested frames per DMA buffer for the given stream, clamped so the byte size stays within the ESP-IDF
 // maximum DMA descriptor size. This is only the value handed to the channel config: ESP-IDF may still adjust
 // it (e.g. cache-line rounding on some targets), so the speaker task reads the size actually allocated back
@@ -185,9 +188,16 @@ void I2SAudioSpeaker::run_speaker_task() {
     bool resync_needed = false;
     // Real frames consumed from the ring buffer that never reached a write record
     uint32_t unrecorded_frames = 0;
-    // Underrun diagnostics (see the loop body)
-    uint32_t gap_frames = 0;      // silence frames inserted after the first real audio
+    // Underrun diagnostics (see the loop body). The warning is issued when real audio fills a whole buffer again
+    // or when the gap grows large, but at most once per DRY_REPORT_INTERVAL_MS: while the source stayed behind
+    // that used to happen on every other buffer - hundreds of lines per playback, each written straight to the
+    // console at this task's priority whenever the log ring was full, costing another underrun and keeping the
+    // main loop in the UART for 100+ ms stretches, stalling every component state machine that runs there.
+    // Suppressed gaps stay accumulated and go into the next report.
+    uint32_t gap_frames = 0;      // silence frames inserted since the previous report
     uint32_t gap_buffers = 0;     // of them, DMA buffers that were entirely silence
+    uint32_t gap_window_start_ms = 0;  // start of the current (not yet reported) gap
+    uint32_t last_dry_report_ms = 0;
     bool stream_data_seen = false;
     // Task self-timing, reported once per second: ``write`` is the time blocked in i2s_channel_write (DMA-paced:
     // ~1000 ms/s while the data keeps up), ``ring wait`` the time spent waiting for the ring buffer to hand over
@@ -383,18 +393,26 @@ void I2SAudioSpeaker::run_speaker_task() {
           stream_data_seen = true;
         }
         if (stream_data_seen && (padded_frames > 0)) {
+          if (gap_frames == 0) {
+            gap_window_start_ms = millis();  // first padded frame of a new gap
+          }
           gap_frames += padded_frames;
           gap_buffers += (real_frames_total == 0) ? 1 : 0;
         }
         const bool resumed = (real_frames_total == frames_per_dma_buffer) && (gap_frames > 0);
         const bool large_gap = gap_frames >= (frames_per_dma_buffer * 50);  // >= 500 ms of inserted silence
         if (resumed || large_gap) {
-          ESP_LOGW(TAG, "Ring buffer ran dry: %u ms of silence inserted (%u whole DMA buffer%s) - the source is not "
-                         "keeping up",
-                   static_cast<unsigned>(this->current_stream_info_.frames_to_microseconds(gap_frames) / 1000),
-                   static_cast<unsigned>(gap_buffers), (gap_buffers == 1) ? "" : "s");
-          gap_frames = 0;
-          gap_buffers = 0;
+          const uint32_t now_ms = millis();
+          if ((now_ms - last_dry_report_ms) >= DRY_REPORT_INTERVAL_MS) {
+            ESP_LOGW(TAG, "Ring buffer ran dry: %u ms of silence inserted in %u ms (%u whole DMA buffer%s) - the "
+                           "source is not keeping up",
+                     static_cast<unsigned>(this->current_stream_info_.frames_to_microseconds(gap_frames) / 1000),
+                     static_cast<unsigned>(now_ms - gap_window_start_ms), static_cast<unsigned>(gap_buffers),
+                     (gap_buffers == 1) ? "" : "s");
+            gap_frames = 0;
+            gap_buffers = 0;
+            last_dry_report_ms = now_ms;
+          }
         }
       }
 

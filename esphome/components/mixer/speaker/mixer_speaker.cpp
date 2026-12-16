@@ -57,7 +57,7 @@ uint32_t task_run_time_us() {
 }
 #endif
 
-void mixer_diag_report(MixerDiag &d, uint32_t sample_rate) {
+void mixer_diag_report(MixerDiag &d, uint32_t sample_rate, MixerSpeaker *mixer) {
   const int64_t now_us = esp_timer_get_time();
   const int64_t elapsed_us = now_us - d.started_us;
   if (elapsed_us < 1000000) {
@@ -84,6 +84,31 @@ void mixer_diag_report(MixerDiag &d, uint32_t sample_rate) {
            static_cast<unsigned>(transfer_ms), static_cast<unsigned>(source_ms), static_cast<unsigned>(mix_ms),
            static_cast<unsigned>(nodata_ms), static_cast<int>(other_ms), static_cast<unsigned>(cpu_ms),
            static_cast<unsigned>(d.iterations));
+  // One line per source that was active since the previous report. ``run`` is the source's state right now and
+  // ``ring`` the audio in its ring buffer; ``start`` counts start_() attempts and ``stop`` why it left RUNNING
+  // (stop command, source timeout, graceful finish) - a source that keeps stopping and restarting is being
+  // cycled through the main loop, which is the only way data stops flowing while the mixer has nothing to do.
+  // ``play`` counts the decoder's play() calls and those that wrote nothing; ``wait`` splits where they blocked:
+  // inside the ring (it was full - normal once the decoder runs ahead) or in vTaskDelay because the ring did not
+  // exist yet (the source is stopped or restarting).
+  const FixedVector<SourceSpeaker *> &sources = mixer->get_source_speakers();
+  for (size_t i = 0; i < sources.size(); i++) {
+    SourceSpeaker *src = sources[i];
+    const SourceSpeaker::DiagCounters c = src->take_diag_counters();
+    const uint32_t ring_ms = src->ring_buffered_ms();
+    const bool active = src->is_running() || (ring_ms > 0) || c.starts > 0 || c.stops_cmd > 0 || c.stops_timeout > 0 ||
+                        c.stops_finish > 0 || c.play_calls > 0;
+    if (!active) {
+      continue;
+    }
+    ESP_LOGI(TAG, "mixer src%u: run=%d ring=%u ms | start=%u stop (cmd=%u timeout=%u finish=%u) | play=%u calls, %u "
+                  "wrote nothing | wait ring=%u ms, no-ring=%u ms",
+             static_cast<unsigned>(i), src->is_running() ? 1 : 0, static_cast<unsigned>(ring_ms),
+             static_cast<unsigned>(c.starts), static_cast<unsigned>(c.stops_cmd),
+             static_cast<unsigned>(c.stops_timeout), static_cast<unsigned>(c.stops_finish),
+             static_cast<unsigned>(c.play_calls), static_cast<unsigned>(c.play_zero),
+             static_cast<unsigned>(c.ring_wait_us / 1000), static_cast<unsigned>(c.no_ring_delay_us / 1000));
+  }
   d = MixerDiag{};
   d.started_us = now_us;
 #if (configGENERATE_RUN_TIME_STATS == 1)
@@ -178,6 +203,7 @@ void SourceSpeaker::loop() {
     if (this->state_ == speaker::STATE_RUNNING) {
       // Clear both STOP and START bits - stop takes precedence
       xEventGroupClearBits(this->event_group_, SOURCE_SPEAKER_COMMAND_STOP | SOURCE_SPEAKER_COMMAND_START);
+      this->diag_.stops_cmd++;
       this->enter_stopping_state_();
     } else if (this->state_ == speaker::STATE_STOPPED) {
       // Already stopped, just clear the command bits
@@ -206,6 +232,7 @@ void SourceSpeaker::loop() {
   // Process state machine
   switch (this->state_) {
     case speaker::STATE_STARTING: {
+      this->diag_.starts++;
       esp_err_t err = this->start_();
       if (err == ESP_OK) {
         this->pending_playback_frames_.store(0, std::memory_order_release);  // reset pending playback frames
@@ -242,9 +269,15 @@ void SourceSpeaker::loop() {
       if (!this->audio_source_->has_buffered_data() &&
           (this->pending_playback_frames_.load(std::memory_order_acquire) == 0)) {
         // No audio data in buffer waiting to get mixed and no frames are pending playback
-        if ((this->timeout_ms_.has_value() && ((millis() - this->last_seen_data_ms_) > this->timeout_ms_.value())) ||
-            this->stop_gracefully_) {
-          // Timeout exceeded or graceful stop requested
+        if (this->timeout_ms_.has_value() && ((millis() - this->last_seen_data_ms_) > this->timeout_ms_.value())) {
+          // Timeout exceeded: the decoder has not written anything for a while (it may have been starved, or it
+          // is waiting for this very source to be running again) - this is the only self-initiated exit from
+          // RUNNING, and restarting costs several main loop iterations, so count it for the diagnostics.
+          this->diag_.stops_timeout++;
+          this->enter_stopping_state_();
+        } else if (this->stop_gracefully_) {
+          // Graceful stop requested and everything has been played
+          this->diag_.stops_finish++;
           this->enter_stopping_state_();
         }
       }
@@ -283,18 +316,39 @@ size_t SourceSpeaker::play(const uint8_t *data, size_t length, TickType_t ticks_
     this->start();
   }
   size_t bytes_written = 0;
+  this->diag_.play_calls++;
   std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
   if (temp_ring_buffer != nullptr) {
     // Only write to the ring buffer if the reference is valid
+    const uint32_t wait_start_us = micros();
     bytes_written = temp_ring_buffer->write_without_replacement(data, length, ticks_to_wait);
+    this->diag_.ring_wait_us += micros() - wait_start_us;
     if (bytes_written > 0) {
       this->last_seen_data_ms_ = millis();
     }
   } else {
     // Delay to avoid repeatedly hammering while waiting for the speaker to start
+    const uint32_t wait_start_us = micros();
     vTaskDelay(ticks_to_wait);
+    this->diag_.no_ring_delay_us += micros() - wait_start_us;
+  }
+  if (bytes_written == 0) {
+    this->diag_.play_zero++;
   }
   return bytes_written;
+}
+
+uint32_t SourceSpeaker::ring_buffered_ms() const {
+  std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
+  if (temp_ring_buffer == nullptr) {
+    return 0;
+  }
+  const uint32_t sample_rate = this->audio_stream_info_.get_sample_rate();
+  if (sample_rate == 0) {
+    return 0;
+  }
+  const uint32_t frames = this->audio_stream_info_.bytes_to_frames(temp_ring_buffer->available());
+  return static_cast<uint32_t>((static_cast<uint64_t>(frames) * 1000) / sample_rate);
 }
 
 void SourceSpeaker::send_command_(uint32_t command_bit, bool wake_loop) {
@@ -595,7 +649,7 @@ void MixerSpeaker::audio_mixer_task(void *params) {
         const int64_t diag_td = esp_timer_get_time();
         delay(TASK_DELAY_MS);
         diag.nodata_us += esp_timer_get_time() - diag_td;
-        mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate());
+        mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate(), this_mixer);
         continue;
       }
 
@@ -705,7 +759,7 @@ void MixerSpeaker::audio_mixer_task(void *params) {
       }
 
       diag.mix_us += esp_timer_get_time() - diag_t2;
-      mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate());
+      mixer_diag_report(diag, this_mixer->audio_stream_info_.value().get_sample_rate(), this_mixer);
     }
 
     xEventGroupSetBits(this_mixer->event_group_, MIXER_TASK_STATE_STOPPING);

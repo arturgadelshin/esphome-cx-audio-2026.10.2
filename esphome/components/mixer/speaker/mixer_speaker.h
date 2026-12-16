@@ -90,6 +90,28 @@ class SourceSpeaker final : public speaker::Speaker, public Component {
 
   std::weak_ptr<audio::RingBufferAudioSource> get_audio_source() { return this->audio_source_; }
 
+  /// @brief Data path diagnostics, consumed by the mixer's per-second report. The fields are written by different
+  /// tasks (decoder task in play(), main loop in loop()) and read by the mixer task; a torn read only skews one
+  /// diagnostics line, so they are plain 32-bit values.
+  struct DiagCounters {
+    uint32_t starts = 0;           ///< start_() attempted (STATE_STARTING entered)
+    uint32_t stops_cmd = 0;        ///< left RUNNING on a stop() command
+    uint32_t stops_timeout = 0;    ///< left RUNNING on the source timeout (ring empty, nothing pending playback)
+    uint32_t stops_finish = 0;     ///< left RUNNING on finish() once the buffer had drained
+    uint32_t play_calls = 0;       ///< play(): calls
+    uint32_t play_zero = 0;        ///< play(): calls that wrote nothing
+    uint32_t ring_wait_us = 0;     ///< play(): time blocked inside the ring buffer (it was full)
+    uint32_t no_ring_delay_us = 0; ///< play(): time in vTaskDelay because the ring did not exist yet
+  };
+  /// Returns the counters accumulated since the previous call and resets them.
+  DiagCounters take_diag_counters() {
+    DiagCounters out = this->diag_;
+    this->diag_ = DiagCounters{};
+    return out;
+  }
+  /// @return Audio currently buffered in the ring buffer, in milliseconds (0 when there is no ring buffer yet).
+  uint32_t ring_buffered_ms() const;
+
  protected:
   friend class MixerSpeaker;
   esp_err_t start_();
@@ -116,6 +138,7 @@ class SourceSpeaker final : public speaker::Speaker, public Component {
 
   EventGroupHandle_t event_group_{nullptr};
   uint32_t stopping_start_ms_{0};
+  DiagCounters diag_;
 };
 
 class MixerSpeaker final : public Component {
@@ -145,6 +168,9 @@ class MixerSpeaker final : public Component {
 
   /// @brief Returns the current number of frames in the output pipeline (written but not yet played)
   uint32_t get_frames_in_pipeline() const { return this->frames_in_pipeline_.load(std::memory_order_acquire); }
+
+  /// @brief The mixer's source speakers, in configuration order (read by the per-second diagnostics report)
+  const FixedVector<SourceSpeaker *> &get_source_speakers() const { return this->source_speakers_; }
 
  protected:
   static void audio_mixer_task(void *params);

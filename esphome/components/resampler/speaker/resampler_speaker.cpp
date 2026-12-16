@@ -14,7 +14,12 @@
 
 namespace esphome::resampler {
 
-static const UBaseType_t RESAMPLER_TASK_PRIORITY = 1;
+// Above the main loop's base priority (1): an unpinned priority-1 task was scheduled onto whichever core ran the
+// lowest-priority task, i.e. next to the media pipeline and loopTask, and lost every contest with them while a
+// resample was due. The resampler is part of the media pipeline (its input comes from the decoder task), so it
+// runs on the pipeline's core at the pipeline's priority; it stays below micro_wake_word (3).
+static const UBaseType_t RESAMPLER_TASK_PRIORITY = 2;
+static const BaseType_t RESAMPLER_TASK_CORE = 1;
 
 static const uint32_t TRANSFER_BUFFER_DURATION_MS = 50;
 
@@ -274,7 +279,7 @@ esp_err_t ResamplerSpeaker::start_() {
   if (this->requires_resampling_()) {
     // Start the resampler task to handle converting sample rates
     if (!this->task_.create(resample_task, "resampler", TASK_STACK_SIZE, (void *) this, RESAMPLER_TASK_PRIORITY,
-                            this->task_stack_in_psram_)) {
+                            this->task_stack_in_psram_, RESAMPLER_TASK_CORE)) {
       return ESP_ERR_NO_MEM;
     }
   }

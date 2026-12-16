@@ -183,6 +183,13 @@ void Logger::process_messages_() {
     RecursionGuard guard(this->main_task_recursion_guard_);
     logger::TaskLogBuffer::LogMessage *message;
     uint16_t text_length;
+    // Bounded drain: a console line costs ~10 ms at 115200 baud, and draining a whole burst of queued lines kept
+    // the main loop in the UART for 100+ ms (measured: 142 ms) - every component state machine (speaker start/stop,
+    // the media pipeline, the mixer sources) runs in this loop. What is left over drains on the next loop()
+    // iteration; the loop stays enabled while messages remain, and the log ring only degrades to direct console
+    // writes from the logging tasks when it is actually full.
+    static constexpr uint32_t DRAIN_BUDGET_US = 25000;
+    const uint32_t drain_start_us = micros();
     while (this->log_buffer_.borrow_message_main_loop(message, text_length)) {
       const char *thread_name = message->thread_name[0] != '\0' ? message->thread_name : nullptr;
       LogBuffer buf{this->tx_buffer_, ESPHOME_LOGGER_TX_BUFFER_SIZE};
@@ -191,6 +198,9 @@ void Logger::process_messages_() {
       // Release the message to allow other tasks to use it as soon as possible
       this->log_buffer_.release_message_main_loop();
       this->write_log_buffer_to_console_(buf);
+      if ((micros() - drain_start_us) >= DRAIN_BUDGET_US) {
+        break;
+      }
     }
   }
 #if !(defined(USE_ZEPHYR) && defined(USE_LOGGER_UART_SELECTION_USB_CDC))
