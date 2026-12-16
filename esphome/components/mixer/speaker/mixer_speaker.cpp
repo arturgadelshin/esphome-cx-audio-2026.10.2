@@ -78,7 +78,7 @@ void mixer_diag_report(MixerDiag &d, uint32_t sample_rate, MixerSpeaker *mixer) 
     other_ms = 0;
   }
   const uint32_t mixed_ms = static_cast<uint32_t>((static_cast<uint64_t>(d.frames) * 1000) / sample_rate);
-  ESP_LOGI(TAG, "mixer (core %d): %u ms mixed per %u ms | out wait %u ms, source %u ms, mix %u ms, no data %u ms, "
+  ESP_LOGD(TAG, "mixer (core %d): %u ms mixed per %u ms | out wait %u ms, source %u ms, mix %u ms, no data %u ms, "
                  "other %d ms | cpu %u ms | %u iterations",
            static_cast<int>(xPortGetCoreID()), static_cast<unsigned>(mixed_ms), static_cast<unsigned>(elapsed_ms),
            static_cast<unsigned>(transfer_ms), static_cast<unsigned>(source_ms), static_cast<unsigned>(mix_ms),
@@ -101,7 +101,7 @@ void mixer_diag_report(MixerDiag &d, uint32_t sample_rate, MixerSpeaker *mixer) 
     if (!active) {
       continue;
     }
-    ESP_LOGI(TAG, "mixer src%u: run=%d ring=%u ms | start=%u stop (cmd=%u timeout=%u finish=%u) | play=%u calls, %u "
+    ESP_LOGD(TAG, "mixer src%u: run=%d ring=%u ms | start=%u stop (cmd=%u timeout=%u finish=%u) | play=%u calls, %u "
                   "wrote nothing | wait ring=%u ms, no-ring=%u ms",
              static_cast<unsigned>(i), src->is_running() ? 1 : 0, static_cast<unsigned>(ring_ms),
              static_cast<unsigned>(c.starts), static_cast<unsigned>(c.stops_cmd),

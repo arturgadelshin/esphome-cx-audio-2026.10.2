@@ -101,7 +101,12 @@ void log_task_cpu() {
       // The classic dual-core FreeRTOS (CONFIG_FREERTOS_SMP off) exposes neither the current core nor an
       // affinity in TaskStatus_t; the mixer and speaker tasks print their own core, and the IDLE0/IDLE1 lines
       // show the headroom of each core.
-      ESP_LOGI(TAG, "cpu: %-16s prio %2u  %4u ms/s  stack min %u w", n.pcTaskName,
+      // DEBUG: the per-second throughput lines (reader, decoder, this snapshot, mixer, speaker) come to ~2 KB/s,
+      // which the 115200-baud console path cannot absorb - non-main tasks whose messages no longer fit the task
+      // log buffer write them straight to the UART and block there for hundreds of milliseconds (measured: the
+      // decoder's 13-line snapshot stretched over 1.5 s, the decoder fell behind and the speaker underran), and
+      // the main loop's drain inherits the mic task's priority through the UART mutex.
+      ESP_LOGD(TAG, "cpu: %-16s prio %2u  %4u ms/s  stack min %u w", n.pcTaskName,
                static_cast<unsigned>(n.uxCurrentPriority), static_cast<unsigned>(ms),
                static_cast<unsigned>(n.usStackHighWaterMark));
     }
@@ -464,7 +469,7 @@ void AudioPipeline::read_task(void *params) {
             const uint32_t bytes = reader->get_diag_bytes();
             const uint32_t kb_per_s =
                 static_cast<uint32_t>((static_cast<uint64_t>(bytes) * 1000U) / elapsed_ms / 1024U);
-            ESP_LOGI(TAG, "%s reader (core %d): source ring %u KB buffered, %u KB free, transfer buffer %u KB | "
+            ESP_LOGD(TAG, "%s reader (core %d): source ring %u KB buffered, %u KB free, transfer buffer %u KB | "
                           "http %u KB/s in %u reads, %u ms in recv, %u ms sink wait | rssi %d dBm",
                      this_pipeline->base_name_.c_str(), static_cast<int>(xPortGetCoreID()),
                      static_cast<unsigned>(ring_buffer->available() / 1024),
@@ -582,7 +587,7 @@ void AudioPipeline::decode_task(void *params) {
             const size_t buffered_kb =
                 (ring_buffer != nullptr) ? ring_buffer->available() / 1024 : 0;
             const size_t free_kb = (ring_buffer != nullptr) ? ring_buffer->free() / 1024 : 0;
-            ESP_LOGI(TAG, "%s decoder (core %d): %u ms decoded per %u ms | sink wait %u ms, source wait %u ms, busy %u ms"
+            ESP_LOGD(TAG, "%s decoder (core %d): %u ms decoded per %u ms | sink wait %u ms, source wait %u ms, busy %u ms"
                             " | source ring %u KB buffered, %u KB free",
                      this_pipeline->base_name_.c_str(), static_cast<int>(xPortGetCoreID()),
                      static_cast<unsigned>(decoded_ms), static_cast<unsigned>(elapsed_ms),

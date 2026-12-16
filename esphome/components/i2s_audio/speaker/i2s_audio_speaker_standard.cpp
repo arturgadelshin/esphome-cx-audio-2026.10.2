@@ -463,7 +463,7 @@ void I2SAudioSpeaker::run_speaker_task() {
         if (other_ms < 0) {
           other_ms = 0;
         }
-        ESP_LOGI(TAG, "speaker (core %d): %u ms elapsed | write %u ms, ring wait %u ms, other %d ms | cpu %u ms | "
+        ESP_LOGD(TAG, "speaker (core %d): %u ms elapsed | write %u ms, ring wait %u ms, other %d ms | cpu %u ms | "
                       "%u buffers (%u padded)",
                  static_cast<int>(xPortGetCoreID()), static_cast<unsigned>(elapsed_ms),
                  static_cast<unsigned>(write_ms), static_cast<unsigned>(fill_wait_ms), static_cast<int>(other_ms),

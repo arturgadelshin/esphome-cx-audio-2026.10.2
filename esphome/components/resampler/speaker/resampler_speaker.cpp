@@ -430,7 +430,7 @@ void ResamplerSpeaker::resample_task(void *params) {
 
       const int64_t now_us = esp_timer_get_time();
       if ((now_us - diag_started_us) >= DIAG_INTERVAL_US) {
-        ESP_LOGI(TAG, "resample task: %u iterations per %u ms, %u KB moved, %u idle yields",
+        ESP_LOGD(TAG, "resample task: %u iterations per %u ms, %u KB moved, %u idle yields",
                  static_cast<unsigned>(diag_iterations), static_cast<unsigned>((now_us - diag_started_us) / 1000),
                  static_cast<unsigned>(diag_bytes / 1024), static_cast<unsigned>(diag_idle_yields));
         diag_iterations = 0;
