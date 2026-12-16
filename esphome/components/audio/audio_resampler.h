@@ -75,6 +75,22 @@ class AudioResampler {
   /// @return AudioResamplerState
   AudioResamplerState resample(bool stop_gracefully, int32_t *ms_differential);
 
+  /// @brief Bytes moved by the last resample() call: written to the sink plus consumed from the source. Zero means the
+  /// call made no progress; together with the time the call took, this tells a blocked call (full sink or empty source
+  /// waits up to the read/write timeout) from one that returned immediately without doing anything.
+  size_t get_last_progress_bytes() const { return this->last_progress_bytes_; }
+
+  /// @brief Resampled bytes waiting in the output transfer buffer for the sink (0 before the first resample()).
+  size_t get_output_buffered_bytes() const {
+    return (this->output_transfer_buffer_ != nullptr) ? this->output_transfer_buffer_->available() : 0;
+  }
+  /// @brief Free bytes in the output transfer buffer (0 before the first resample()).
+  size_t get_output_free_bytes() const {
+    return (this->output_transfer_buffer_ != nullptr) ? this->output_transfer_buffer_->free() : 0;
+  }
+  /// @brief Bytes currently exposed from the source ring buffer (0 before the first resample()).
+  size_t get_source_available_bytes() const { return (this->audio_source_ != nullptr) ? this->audio_source_->available() : 0; }
+
   /// @brief Pauses sending resampled audio to the sink. If paused, it will continue to process internal buffers.
   /// @param pause_state If true, audio data is not sent to the sink.
   void set_pause_output_state(bool pause_state) { this->pause_output_ = pause_state; }
@@ -89,6 +105,8 @@ class AudioResampler {
 
   uint32_t accumulated_frames_used_{0};
   uint32_t accumulated_frames_generated_{0};
+
+  size_t last_progress_bytes_{0};
 
   bool pause_output_{false};
 

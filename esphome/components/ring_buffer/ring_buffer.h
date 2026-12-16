@@ -96,6 +96,16 @@ class RingBuffer {
   size_t free() const;
 
   /**
+   * @brief Returns the total capacity of the ring buffer in bytes.
+   *
+   * A single write_without_replacement() call can never place more than this many bytes at once: the underlying
+   * IDF byte buffer refuses an item larger than the whole buffer immediately, without waiting.
+   *
+   * @return Capacity in bytes
+   */
+  size_t capacity() const { return this->size_; }
+
+  /**
    * @brief Resets the ring buffer, discarding all stored data.
    *
    * @return pdPASS if successful, pdFAIL otherwise

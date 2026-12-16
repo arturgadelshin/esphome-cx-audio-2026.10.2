@@ -120,10 +120,12 @@ AudioResamplerState AudioResampler::resample(bool stop_gracefully, int32_t *ms_d
     }
   }
 
+  size_t bytes_written = 0;
+  size_t consumed_bytes = 0;
   if (!this->pause_output_) {
     // Move audio data to the sink without shifting the data in the output transfer buffer to avoid unnecessary, slow
     // data moves
-    this->output_transfer_buffer_->transfer_data_to_sink(pdMS_TO_TICKS(READ_WRITE_TIMEOUT_MS), false);
+    bytes_written = this->output_transfer_buffer_->transfer_data_to_sink(pdMS_TO_TICKS(READ_WRITE_TIMEOUT_MS), false);
   } else {
     // If paused, block to avoid wasting CPU resources
     delay(READ_WRITE_TIMEOUT_MS);
@@ -135,6 +137,7 @@ AudioResamplerState AudioResampler::resample(bool stop_gracefully, int32_t *ms_d
 
   if (this->audio_source_->available() == 0) {
     // No samples available to process
+    this->last_progress_bytes_ = bytes_written;
     return AudioResamplerState::RESAMPLING;
   }
 
@@ -151,7 +154,8 @@ AudioResamplerState AudioResampler::resample(bool stop_gracefully, int32_t *ms_d
         this->resampler_->resample(this->audio_source_->data(), this->output_transfer_buffer_->get_buffer_end(),
                                    frames_available, frames_free, -3);
 
-    this->audio_source_->consume(this->input_stream_info_.frames_to_bytes(results.frames_used));
+    consumed_bytes = this->input_stream_info_.frames_to_bytes(results.frames_used);
+    this->audio_source_->consume(consumed_bytes);
     this->output_transfer_buffer_->increase_buffer_length(
         this->output_stream_info_.frames_to_bytes(results.frames_generated));
 
@@ -178,10 +182,12 @@ AudioResamplerState AudioResampler::resample(bool stop_gracefully, int32_t *ms_d
     std::memcpy((void *) this->output_transfer_buffer_->get_buffer_end(), (const void *) this->audio_source_->data(),
                 bytes_to_transfer);
 
+    consumed_bytes = bytes_to_transfer;
     this->audio_source_->consume(bytes_to_transfer);
     this->output_transfer_buffer_->increase_buffer_length(bytes_to_transfer);
   }
 
+  this->last_progress_bytes_ = bytes_written + consumed_bytes;
   return AudioResamplerState::RESAMPLING;
 }
 

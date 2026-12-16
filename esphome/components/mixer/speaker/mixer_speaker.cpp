@@ -372,6 +372,16 @@ esp_err_t SourceSpeaker::start_() {
       (this->audio_stream_info_.ms_to_bytes(this->buffer_duration_ms_) / bytes_per_frame) * bytes_per_frame;
   if (this->audio_source_ == nullptr) {
     std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
+    if ((temp_ring_buffer != nullptr) && (temp_ring_buffer->capacity() < ring_buffer_size)) {
+      // The ring dates from a start before the stream's format was known, so it was sized from a smaller format
+      // (typically the default 16 kHz mono info). The IDF byte buffer refuses an item larger than the whole buffer
+      // immediately - a writer with bigger chunks would never place a byte and never block either. Nothing reads the
+      // ring while the source is not running, so replace it.
+      ESP_LOGW(TAG, "Source speaker ring buffer too small for the stream (%u < %u bytes) - recreating",
+               static_cast<unsigned>(temp_ring_buffer->capacity()), static_cast<unsigned>(ring_buffer_size));
+      temp_ring_buffer.reset();
+      this->ring_buffer_.reset();
+    }
     if (temp_ring_buffer == nullptr) {
       temp_ring_buffer = ring_buffer::RingBuffer::create(ring_buffer_size);
       this->ring_buffer_ = temp_ring_buffer;

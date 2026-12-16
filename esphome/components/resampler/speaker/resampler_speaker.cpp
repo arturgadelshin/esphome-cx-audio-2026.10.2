@@ -11,15 +11,26 @@
 
 #include <algorithm>
 #include <cstring>
+#include <esp_timer.h>
 
 namespace esphome::resampler {
 
-// Above the main loop's base priority (1): an unpinned priority-1 task was scheduled onto whichever core ran the
-// lowest-priority task, i.e. next to the media pipeline and loopTask, and lost every contest with them while a
-// resample was due. The resampler is part of the media pipeline (its input comes from the decoder task), so it
-// runs on the pipeline's core at the pipeline's priority; it stays below micro_wake_word (3).
-static const UBaseType_t RESAMPLER_TASK_PRIORITY = 2;
-static const BaseType_t RESAMPLER_TASK_CORE = 1;
+// Upstream scheduling: priority 1 (the main loop's) and no core affinity. The loop below has no delay of its own, and
+// its only exit besides a failed stream is the stop command - which is delivered by the main loop. Run 9
+// (2026-12-16) tried priority 2 pinned to core 1 "for consistency with the other pipeline tasks": on the first 44.1
+// kHz file (the error sound) the task never blocked - the sink's ring buffer had been sized from the default
+// 16 kHz mono stream info and refused every 50 ms chunk at once (see SpeakerTap::start()) - so it starved the main
+// loop on that core for the whole 30 s task watchdog window and the watchdog panicked the device (the OTA slot was
+// still unconfirmed, so the bootloader rolled back). At equal priority FreeRTOS time-slices between the two tasks, so
+// the loop always gets to run, whatever this task does; the idle yield below is the second line of defence.
+static const UBaseType_t RESAMPLER_TASK_PRIORITY = 1;
+static const BaseType_t RESAMPLER_TASK_CORE = tskNO_AFFINITY;
+
+// A resample() call that moved nothing and returned faster than this did not take either blocking path (full sink or
+// empty source wait for READ_WRITE_TIMEOUT_MS = 20 ms): yield instead of spinning.
+static const uint32_t IDLE_ITERATION_US = 2000;
+static const uint32_t IDLE_YIELD_MS = 10;
+static const uint32_t DIAG_INTERVAL_US = 1000000;
 
 static const uint32_t TRANSFER_BUFFER_DURATION_MS = 50;
 
@@ -366,6 +377,17 @@ void ResamplerSpeaker::resample_task(void *params) {
       xEventGroupSetBits(this_resampler->event_group_, ResamplingEventGroupBits::ERR_ESP_NOT_SUPPORTED);
     }
 
+    // Loop self-diagnostics, INFO once a second while running and once at exit: a normal stream shows a few
+    // iterations per second (each blocked up to 20 ms in the ring buffer); thousands of iterations with no bytes
+    // moved is the spin described above, thousands with bytes is a source that never runs dry.
+    uint32_t diag_iterations = 0;
+    uint32_t diag_idle_yields = 0;
+    bool diag_idle_warned = false;
+    size_t diag_bytes = 0;
+    const int64_t started_us = esp_timer_get_time();
+    int64_t diag_started_us = started_us;
+    const char *exit_reason = "stop command";
+
     while (err == ESP_OK) {
       uint32_t event_bits = xEventGroupGetBits(this_resampler->event_group_);
 
@@ -375,15 +397,52 @@ void ResamplerSpeaker::resample_task(void *params) {
 
       // Stop gracefully if the decoder is done
       int32_t ms_differential = 0;
+      const int64_t iteration_started_us = esp_timer_get_time();
       audio::AudioResamplerState resampler_state = resampler->resample(false, &ms_differential);
+      diag_iterations++;
+      const size_t progress = resampler->get_last_progress_bytes();
+      diag_bytes += progress;
 
       if (resampler_state == audio::AudioResamplerState::FINISHED) {
+        exit_reason = "finished";
         break;
       } else if (resampler_state == audio::AudioResamplerState::FAILED) {
         xEventGroupSetBits(this_resampler->event_group_, ResamplingEventGroupBits::ERR_ESP_FAIL);
+        exit_reason = "failed";
         break;
       }
+
+      if ((progress == 0) && ((esp_timer_get_time() - iteration_started_us) < IDLE_ITERATION_US)) {
+        vTaskDelay(pdMS_TO_TICKS(IDLE_YIELD_MS));
+        diag_idle_yields++;
+        if (!diag_idle_warned) {
+          // Neither blocking path was taken and nothing moved. Bytes waiting for the sink with the sink returning
+          // at once means the sink refuses the chunk for good (e.g. a ring buffer smaller than one chunk), not that
+          // it is full; bytes free in the output with the source empty means the source returns at once.
+          ESP_LOGW(TAG, "resample task: idle iteration - %u bytes wait for the sink, output buffer %u bytes free, "
+                        "source offers %u bytes",
+                   static_cast<unsigned>(resampler->get_output_buffered_bytes()),
+                   static_cast<unsigned>(resampler->get_output_free_bytes()),
+                   static_cast<unsigned>(resampler->get_source_available_bytes()));
+          diag_idle_warned = true;
+        }
+      }
+
+      const int64_t now_us = esp_timer_get_time();
+      if ((now_us - diag_started_us) >= DIAG_INTERVAL_US) {
+        ESP_LOGI(TAG, "resample task: %u iterations per %u ms, %u KB moved, %u idle yields",
+                 static_cast<unsigned>(diag_iterations), static_cast<unsigned>((now_us - diag_started_us) / 1000),
+                 static_cast<unsigned>(diag_bytes / 1024), static_cast<unsigned>(diag_idle_yields));
+        diag_iterations = 0;
+        diag_idle_yields = 0;
+        diag_idle_warned = false;
+        diag_bytes = 0;
+        diag_started_us = now_us;
+      }
     }
+
+    ESP_LOGI(TAG, "resample task: %s after %u ms", exit_reason,
+             static_cast<unsigned>((esp_timer_get_time() - started_us) / 1000));
 
     xEventGroupSetBits(this_resampler->event_group_, ResamplingEventGroupBits::STATE_STOPPING);
   }

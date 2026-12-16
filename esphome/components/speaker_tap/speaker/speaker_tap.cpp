@@ -76,6 +76,15 @@ size_t SpeakerTap::play(const uint8_t *data, size_t length, TickType_t ticks_to_
 }
 
 void SpeakerTap::start() {
+  if (this->output_speaker_ == nullptr) {
+    return;
+  }
+
+  // Формат — выходу до его старта. ResamplerSpeaker::start_() задаёт формат тапу и сразу запускает его, а
+  // источник микшера (SourceSpeaker) создаёт своё кольцо по тому формату, который у него есть на момент старта,
+  // и больше не пересоздаёт. До этой правки формат доходил только через play(), т.е. позже: кольцо создавалось
+  // по дефолту (16 кГц/mono = 3200 байт на 100 мс), а чанк ресемплера 48 кГц (50 мс) в него не помещался никогда.
+  this->output_speaker_->set_audio_stream_info(this->audio_stream_info_);
   this->state_ = speaker::STATE_RUNNING;
   this->output_speaker_->start();
   this->start_callbacks_.call();
