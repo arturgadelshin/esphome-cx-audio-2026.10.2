@@ -5,6 +5,8 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include <freertos/task.h>
+
 namespace esphome::ring_buffer {
 
 static const char *const TAG = "ring_buffer";
@@ -95,18 +97,62 @@ size_t RingBuffer::write(const void *data, size_t len) {
 
 size_t RingBuffer::write_without_replacement(const void *data, size_t len, TickType_t ticks_to_wait,
                                              bool write_partial) {
-  if (!xRingbufferSend(this->handle_(), data, len, ticks_to_wait)) {
-    if (!write_partial) {
-      return 0;  // Not enough space available and not allowed to write partial data
+  const size_t capacity = this->capacity();
+  if ((len <= capacity) || (!write_partial)) {
+    // Upstream behaviour: the chunk goes in as one item, waiting up to the timeout; in partial mode whatever fits
+    // is written when the whole chunk did not go in. The IDF byte buffer refuses an item larger than the whole
+    // buffer at once, whatever the timeout; for all-or-nothing callers that refusal stays the answer.
+    if (!xRingbufferSend(this->handle_(), data, len, ticks_to_wait)) {
+      if (!write_partial) {
+        return 0;  // Not enough space available and not allowed to write partial data
+      }
+      // Couldn't fit all the data, write what will fit
+      size_t free = std::min(this->free(), len);
+      if (xRingbufferSend(this->handle_(), data, free, 0)) {
+        return free;
+      }
+      return 0;
     }
-    // Couldn't fit all the data, write what will fit
-    size_t free = std::min(this->free(), len);
-    if (xRingbufferSend(this->handle_(), data, free, 0)) {
-      return free;
+    return len;
+  }
+
+  // Partial mode with a chunk larger than the whole buffer (run 12, 2026-12-16: the decoder handed its entire
+  // 12.5 KB output buffer to the 8.8 KB input ring of the resampler for the 44.1 kHz error sound). The single-item
+  // send above returns at once for such a chunk, and the "write what fits" fallback returns at once as well for as
+  // long as nothing is free - so a writer with a timeout spins instead of waiting: the decoder (priority 2, on the
+  // main loop's core) starved the main loop and the resampler task (priority 1) on that core until the task watchdog
+  // reset the device. Send the chunk in pieces of at most a quarter of the buffer instead: every piece goes through
+  // the blocking send path, all pieces share one deadline, and the call returns what went in. A quarter, not the
+  // whole buffer, so that a piece fits as soon as the reader has released one of its chunks; the consumers splice
+  // sub-frame tails themselves, so odd piece sizes are harmless.
+  const size_t piece_size = std::max<size_t>(capacity / 4, 1);
+  if (ticks_to_wait == 0) {
+    // Not allowed to wait: write what fits at once, exactly like the partial path above.
+    const size_t fit = std::min(this->free(), len);
+    if ((fit > 0) && (xRingbufferSend(this->handle_(), data, fit, 0) == pdTRUE)) {
+      return fit;
     }
     return 0;
   }
-  return len;
+  const bool has_deadline = (ticks_to_wait != portMAX_DELAY);
+  TimeOut_t timeout;
+  if (has_deadline) {
+    vTaskSetTimeOutState(&timeout);
+  }
+  size_t bytes_written = 0;
+  while (bytes_written < len) {
+    TickType_t piece_ticks = ticks_to_wait;
+    if (has_deadline && (xTaskCheckForTimeOut(&timeout, &piece_ticks) != pdFALSE)) {
+      break;
+    }
+    const size_t piece = std::min(piece_size, len - bytes_written);
+    if (xRingbufferSend(this->handle_(), static_cast<const uint8_t *>(data) + bytes_written, piece, piece_ticks) !=
+        pdTRUE) {
+      break;
+    }
+    bytes_written += piece;
+  }
+  return bytes_written;
 }
 
 size_t RingBuffer::available() const {

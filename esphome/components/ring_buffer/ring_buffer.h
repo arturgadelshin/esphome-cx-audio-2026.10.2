@@ -66,10 +66,13 @@ class RingBuffer {
    *
    * The provided data is written to the ring buffer. If not enough space is available,
    * the function will wait up to `ticks_to_wait` FreeRTOS ticks before writing as much as possible.
+   * A chunk larger than the whole buffer is sent in pieces (partial mode only; an all-or-nothing
+   * write of such a chunk fails at once, as the underlying byte buffer refuses the item).
    *
    * @param data Pointer to data for writing
    * @param len Number of bytes to write
    * @param ticks_to_wait Maximum number of FreeRTOS ticks to wait (default: 0)
+   * @param write_partial Whether to write as much as fits when the whole chunk does not go in (default: true)
    * @return Number of bytes written
    */
   size_t write_without_replacement(const void *data, size_t len, TickType_t ticks_to_wait = 0,
@@ -98,8 +101,8 @@ class RingBuffer {
   /**
    * @brief Returns the total capacity of the ring buffer in bytes.
    *
-   * A single write_without_replacement() call can never place more than this many bytes at once: the underlying
-   * IDF byte buffer refuses an item larger than the whole buffer immediately, without waiting.
+   * The underlying IDF byte buffer refuses a single item larger than this without waiting;
+   * write_without_replacement() in partial mode splits such a chunk into pieces.
    *
    * @return Capacity in bytes
    */
